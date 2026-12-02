@@ -1,7 +1,6 @@
+use super::refresh::{RefreshQuery, RefreshUpdate, RunnerRefresh};
 use crate::client::GitLabClient;
-use crate::conductor::{
-    Conductor, EnrichmentProgress, QueryOutcome, QueryProfile, RunnerEnrichmentCache,
-};
+use crate::conductor::{Conductor, EnrichmentProgress, QueryOutcome};
 use crate::config::{
     format_runner_targets, parse_runner_targets, AppConfig, RotationWaitConfig, RunnerDiscoveryMode,
 };
@@ -25,12 +24,8 @@ use ratatui::widgets::{ListState, ScrollbarState, TableState};
 use reqwest::Url;
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::Arc;
 use std::time::Instant;
 use termina::event::{KeyCode, KeyEvent, Modifiers};
-use tokio::sync::mpsc;
-
-const SEARCH_UPDATE_CAPACITY: usize = 64;
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy, Hash)]
 pub enum Tab {
@@ -123,13 +118,14 @@ impl Tab {
         }
     }
 
-    const fn query_mode(self) -> TabQueryMode {
+    const fn query_mode(self, threshold: ContactThreshold) -> RefreshQuery {
         match self {
-            Self::Runners | Self::Health | Self::Workers => TabQueryMode::Full,
-            Self::Offline => TabQueryMode::Offline,
-            Self::Uncontacted => TabQueryMode::Uncontacted,
-            Self::Empty => TabQueryMode::Empty,
-            Self::Rotating => TabQueryMode::Rotating,
+            Self::Runners => RefreshQuery::Progressive,
+            Self::Health | Self::Workers => RefreshQuery::Full,
+            Self::Offline => RefreshQuery::Offline,
+            Self::Uncontacted => RefreshQuery::Uncontacted(threshold),
+            Self::Empty => RefreshQuery::Empty,
+            Self::Rotating => RefreshQuery::Rotating,
         }
     }
 }
@@ -316,25 +312,6 @@ impl SettingsDraft {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TabQueryMode {
-    Full,
-    Offline,
-    Uncontacted,
-    Empty,
-    Rotating,
-}
-
-fn summary_discovery_filters(filters: &RunnerFilters) -> RunnerFilters {
-    RunnerFilters {
-        tag_list: filters.tag_list.clone(),
-        status: filters.status.clone(),
-        runner_type: filters.runner_type.clone(),
-        paused: filters.paused,
-        ..RunnerFilters::default()
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SearchPhase {
     #[default]
@@ -343,30 +320,6 @@ pub enum SearchPhase {
     Enriching,
 }
 
-enum SearchUpdateKind {
-    Summaries(QueryOutcome),
-    Enrichment(EnrichmentProgress),
-    Complete(Box<SearchCompletion>),
-    Failed(anyhow::Error),
-}
-
-struct SearchCompletion {
-    outcome: QueryOutcome,
-    cache: Option<RunnerEnrichmentCache>,
-}
-
-struct SearchUpdate {
-    generation: u64,
-    tab: Tab,
-    kind: SearchUpdateKind,
-}
-
-struct PendingSearch {
-    handle: tokio::task::JoinHandle<()>,
-    updates: mpsc::Receiver<SearchUpdate>,
-}
-
-/// Lightweight projection into the canonical runner and manager store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ManagerRow {
     pub runner_index: usize,
@@ -484,9 +437,7 @@ pub struct App {
     pub last_poll_at: Option<Instant>,
     pub last_refresh_at: Option<Instant>,
     pub last_fetch_failed: bool,
-    search_generation: u64,
-    pending_search: Option<PendingSearch>,
-    enrichment_cache: Arc<RunnerEnrichmentCache>,
+    refresh: RunnerRefresh,
     search_runner_indices: Option<HashMap<u64, usize>>,
     /// True after the last `AllRunners` fetch fell back from /runners/all to /runners (403).
     pub all_runners_fell_back: bool,
@@ -551,9 +502,7 @@ impl App {
             last_poll_at: None,
             last_refresh_at: None,
             last_fetch_failed: false,
-            search_generation: 0,
-            pending_search: None,
-            enrichment_cache: Arc::default(),
+            refresh: RunnerRefresh::default(),
             search_runner_indices: None,
             all_runners_fell_back: false,
             settings_draft,
@@ -717,13 +666,13 @@ impl App {
         );
         self.settings_draft.discovery_mode = next;
         self.loaded_tab = None;
-        self.enrichment_cache = Arc::default();
+        self.refresh.reset();
     }
 
     fn install_runtime_configuration(&mut self, config: AppConfig, conductor: Conductor) {
         self.config = config;
         self.conductor = conductor;
-        self.enrichment_cache = Arc::default();
+        self.refresh.reset();
     }
 
     pub fn has_loaded_active_tab(&self) -> bool {
@@ -916,274 +865,36 @@ impl App {
         if self.demo_mode {
             self.conductor.demo_mode = true;
         }
-        if let Some(pending) = self.pending_search.take() {
-            pending.handle.abort();
-        }
-        self.search_generation = self.search_generation.wrapping_add(1);
+        let tab = self.active_tab();
+        let filters = self.build_filters();
+        let query = tab.query_mode(self.stale_contact_threshold());
+        self.refresh.start(&self.conductor, tab, query, filters);
         self.search_runner_indices = None;
-        let generation = self.search_generation;
         self.is_loading = true;
         self.search_phase = SearchPhase::Discovering;
         self.has_partial_results = false;
         self.error_message = None;
-
-        let conductor = self.conductor.clone();
-        let filters = self.build_filters();
-        let summary_filters = summary_discovery_filters(&filters);
-        let tab = self.active_tab();
-        let enrichment_cache = (tab == Tab::Runners).then(|| Arc::clone(&self.enrichment_cache));
-        let threshold = self.stale_contact_threshold();
-        let (updates_tx, updates_rx) = mpsc::channel(SEARCH_UPDATE_CAPACITY);
-
-        let handle = tokio::spawn(async move {
-            if let Some(enrichment_cache) = enrichment_cache {
-                match conductor
-                    .fetch_runner_summaries_with_metrics(summary_filters.clone())
-                    .await
-                {
-                    Ok(summaries) => {
-                        if updates_tx
-                            .send(SearchUpdate {
-                                generation,
-                                tab,
-                                kind: SearchUpdateKind::Summaries(summaries.clone()),
-                            })
-                            .await
-                            .is_err()
-                        {
-                            return;
-                        }
-
-                        let progress_tx = updates_tx.clone();
-                        let cached_outcome = conductor
-                            .stream_runner_summary_enrichment(
-                                summaries,
-                                filters,
-                                summary_filters,
-                                QueryProfile::Full,
-                                enrichment_cache,
-                                move |outcome| {
-                                    let progress_tx = progress_tx.clone();
-                                    async move {
-                                        progress_tx
-                                            .send(SearchUpdate {
-                                                generation,
-                                                tab,
-                                                kind: SearchUpdateKind::Enrichment(outcome),
-                                            })
-                                            .await
-                                            .is_ok()
-                                    }
-                                },
-                            )
-                            .await;
-                        let kind = match cached_outcome {
-                            Ok(cached_outcome) => {
-                                SearchUpdateKind::Complete(Box::new(SearchCompletion {
-                                    outcome: cached_outcome.outcome,
-                                    cache: Some(cached_outcome.cache),
-                                }))
-                            }
-                            Err(error) => SearchUpdateKind::Failed(error),
-                        };
-                        let _ = updates_tx
-                            .send(SearchUpdate {
-                                generation,
-                                tab,
-                                kind,
-                            })
-                            .await;
-                    }
-                    Err(error) => {
-                        let _ = updates_tx
-                            .send(SearchUpdate {
-                                generation,
-                                tab,
-                                kind: SearchUpdateKind::Failed(error),
-                            })
-                            .await;
-                    }
-                }
-                return;
-            }
-
-            let result = match tab.query_mode() {
-                TabQueryMode::Full => conductor.fetch_runners_with_metrics(filters).await,
-                TabQueryMode::Offline => conductor.list_offline_runners_with_metrics(filters).await,
-                TabQueryMode::Uncontacted => {
-                    conductor
-                        .list_uncontacted_runners_with_metrics(filters, threshold)
-                        .await
-                }
-                TabQueryMode::Empty => {
-                    conductor
-                        .list_runners_without_managers_with_metrics(filters)
-                        .await
-                }
-                TabQueryMode::Rotating => {
-                    conductor
-                        .detect_rotating_runners_with_metrics(filters)
-                        .await
-                }
-            };
-            let kind = match result {
-                Ok(outcome) => SearchUpdateKind::Complete(Box::new(SearchCompletion {
-                    outcome,
-                    cache: None,
-                })),
-                Err(error) => SearchUpdateKind::Failed(error),
-            };
-            let _ = updates_tx
-                .send(SearchUpdate {
-                    generation,
-                    tab,
-                    kind,
-                })
-                .await;
-        });
-
-        self.pending_search = Some(PendingSearch {
-            handle,
-            updates: updates_rx,
-        });
     }
 
-    /// Check whether the background search has finished and, if so, apply its result.
-    pub async fn poll_pending_search(&mut self) {
-        let mut updates = Vec::new();
-        let mut channel_closed = false;
-        if let Some(pending) = self.pending_search.as_mut() {
-            for _ in 0..SEARCH_UPDATE_CAPACITY {
-                match pending.updates.try_recv() {
-                    Ok(update) => updates.push(update),
-                    Err(mpsc::error::TryRecvError::Empty) => break,
-                    Err(mpsc::error::TryRecvError::Disconnected) => {
-                        channel_closed = true;
-                        break;
-                    }
-                }
-            }
-        }
-
-        let saw_terminal = self.process_search_updates(updates);
-
-        // Only a drained, closed channel proves that no terminal update can still arrive.
-        if saw_terminal || channel_closed {
-            if let Some(pending) = self.pending_search.take() {
-                if let Err(error) = pending.handle.await {
-                    if !error.is_cancelled() && self.is_loading {
-                        self.process_search_failure(&anyhow::anyhow!(
-                            "Search task failed unexpectedly: {error}"
-                        ));
-                    }
-                } else if channel_closed && !saw_terminal && self.is_loading {
-                    self.process_search_failure(&anyhow::anyhow!(
-                        "Search task ended without a final update"
-                    ));
-                }
+    async fn poll_pending_search(&mut self) {
+        if let Some((tab, updates)) = self.refresh.poll().await {
+            for update in updates {
+                self.apply_refresh_update(tab, update);
             }
         }
     }
 
-    /// Wait for the background search task to finish (test helper only).
     #[cfg(test)]
-    pub async fn await_pending_search(&mut self) {
-        while self.pending_search.is_some() {
+    async fn await_pending_search(&mut self) {
+        while self.is_loading {
             self.poll_pending_search().await;
             tokio::task::yield_now().await;
         }
     }
 
-    /// Blocking search used in tests.
-    #[cfg(test)]
-    pub async fn execute_search(&mut self) {
-        self.is_loading = true;
-        self.search_phase = SearchPhase::Discovering;
-        self.has_partial_results = false;
-        self.error_message = None;
-        let tab = self.active_tab();
-        let filters = self.build_filters();
-        let threshold = self.stale_contact_threshold();
-
-        let result = match tab.query_mode() {
-            TabQueryMode::Full => self.conductor.fetch_runners_with_metrics(filters).await,
-            TabQueryMode::Offline => {
-                self.conductor
-                    .list_offline_runners_with_metrics(filters)
-                    .await
-            }
-            TabQueryMode::Uncontacted => {
-                self.conductor
-                    .list_uncontacted_runners_with_metrics(filters, threshold)
-                    .await
-            }
-            TabQueryMode::Empty => {
-                self.conductor
-                    .list_runners_without_managers_with_metrics(filters)
-                    .await
-            }
-            TabQueryMode::Rotating => {
-                self.conductor
-                    .detect_rotating_runners_with_metrics(filters)
-                    .await
-            }
-        };
-
-        self.process_search_result(tab, result);
-    }
-
-    #[cfg(test)]
-    fn process_search_result(&mut self, tab: Tab, result: anyhow::Result<QueryOutcome>) {
-        match result {
-            Ok(outcome) => self.process_search_success(tab, outcome),
-            Err(error) => self.process_search_failure(&error),
-        }
-    }
-
-    fn process_search_updates(&mut self, updates: Vec<SearchUpdate>) -> bool {
-        let mut enrichment: Option<(Tab, EnrichmentProgress)> = None;
-        let mut saw_terminal = false;
-        for update in updates {
-            if update.generation != self.search_generation {
-                continue;
-            }
-            match update.kind {
-                SearchUpdateKind::Enrichment(progress) => {
-                    if let Some((_, batch)) = &mut enrichment {
-                        batch.runners.extend(progress.runners);
-                        batch.metrics = progress.metrics;
-                    } else {
-                        enrichment = Some((update.tab, progress));
-                    }
-                }
-                SearchUpdateKind::Complete(_) => {
-                    // Completion already includes the pending updates and applies final filters.
-                    enrichment = None;
-                    self.process_search_update(update);
-                    saw_terminal = true;
-                }
-                _ => {
-                    if let Some((tab, progress)) = enrichment.take() {
-                        self.apply_enrichment_progress(tab, progress);
-                    }
-                    saw_terminal |= matches!(update.kind, SearchUpdateKind::Failed(_));
-                    self.process_search_update(update);
-                }
-            }
-        }
-        if let Some((tab, progress)) = enrichment {
-            self.apply_enrichment_progress(tab, progress);
-        }
-        saw_terminal
-    }
-
-    fn process_search_update(&mut self, update: SearchUpdate) {
-        if update.generation != self.search_generation {
-            return;
-        }
-
-        match update.kind {
-            SearchUpdateKind::Summaries(outcome) => {
+    fn apply_refresh_update(&mut self, tab: Tab, update: RefreshUpdate) {
+        match update {
+            RefreshUpdate::Summaries(outcome) => {
                 self.is_loading = true;
                 self.search_phase = SearchPhase::Enriching;
                 self.has_partial_results = true;
@@ -1191,22 +902,17 @@ impl App {
                 self.all_runners_fell_back = outcome.all_runners_fell_back;
                 self.live_query_metrics = Some(outcome.metrics);
                 self.render_runners_preserving_selection(
-                    update.tab,
+                    tab,
                     outcome.runners,
                     Some(RunnerFilters::default()),
                 );
-                self.loaded_tab = Some(update.tab);
+                self.loaded_tab = Some(tab);
             }
-            SearchUpdateKind::Enrichment(progress) => {
-                self.apply_enrichment_progress(update.tab, progress);
+            RefreshUpdate::Enrichment(progress) => {
+                self.apply_enrichment_progress(tab, progress);
             }
-            SearchUpdateKind::Complete(completion) => {
-                if let Some(cache) = completion.cache {
-                    self.enrichment_cache = Arc::new(cache);
-                }
-                self.process_search_success(update.tab, completion.outcome);
-            }
-            SearchUpdateKind::Failed(error) => self.process_search_failure(&error),
+            RefreshUpdate::Complete(outcome) => self.process_search_success(tab, outcome),
+            RefreshUpdate::Failed(error) => self.process_search_failure(&error),
         }
     }
 
@@ -1349,7 +1055,7 @@ impl App {
     }
 
     pub fn seed_demo_data(&mut self, runners: Vec<Runner>) {
-        self.enrichment_cache = Arc::default();
+        self.refresh.reset();
         self.renders_from_runners(Tab::Runners, runners);
         self.loaded_tab = Some(Tab::Runners);
         self.last_refresh_at = Some(Instant::now());
@@ -2539,67 +2245,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn finished_task_keeps_its_open_update_channel_until_terminal_delivery() {
-        let mut app = test_app();
-        app.is_loading = true;
-        let (sender, updates) = mpsc::channel(4);
-        let handle = tokio::spawn(async {});
-        while !handle.is_finished() {
-            tokio::task::yield_now().await;
-        }
-        app.pending_search = Some(PendingSearch { handle, updates });
-
-        app.poll_pending_search().await;
-        assert!(
-            app.is_loading,
-            "task completion alone must not discard an open channel"
-        );
-        assert!(app.error_message.is_none());
-
-        sender
-            .send(SearchUpdate {
-                generation: app.search_generation,
-                tab: Tab::Runners,
-                kind: SearchUpdateKind::Complete(Box::new(SearchCompletion {
-                    outcome: test_outcome(vec![test_runner(1, vec![])]),
-                    cache: None,
-                })),
-            })
-            .await
-            .unwrap();
-        drop(sender);
-        app.poll_pending_search().await;
-        assert!(!app.is_loading);
-        assert_eq!(app.raw_runners[0].id, 1);
-        assert!(app.error_message.is_none());
-        assert!(app.pending_search.is_none());
-    }
-
-    #[tokio::test]
-    async fn closed_update_channel_without_completion_ends_loading_with_an_error() {
-        let mut app = test_app();
-        app.is_loading = true;
-        let (sender, updates) = mpsc::channel(4);
-        let handle = tokio::spawn(async move {
-            drop(sender);
-        });
-        while !handle.is_finished() {
-            tokio::task::yield_now().await;
-        }
-        app.pending_search = Some(PendingSearch { handle, updates });
-
-        app.poll_pending_search().await;
-
-        assert!(!app.is_loading);
-        assert!(app.pending_search.is_none());
-        assert!(app
-            .error_message
-            .as_ref()
-            .unwrap()
-            .contains("without a final update"));
-    }
-
-    #[tokio::test]
     async fn failed_manager_enrichment_keeps_rows_but_reports_an_incomplete_search() {
         let mut server = Server::new_async().await;
         let list = server
@@ -2885,13 +2530,20 @@ mod tests {
 
     #[test]
     fn test_active_tab_query_mapping() {
-        assert_eq!(Tab::Runners.query_mode(), TabQueryMode::Full);
-        assert_eq!(Tab::Health.query_mode(), TabQueryMode::Full);
-        assert_eq!(Tab::Workers.query_mode(), TabQueryMode::Full);
-        assert_eq!(Tab::Offline.query_mode(), TabQueryMode::Offline);
-        assert_eq!(Tab::Uncontacted.query_mode(), TabQueryMode::Uncontacted);
-        assert_eq!(Tab::Empty.query_mode(), TabQueryMode::Empty);
-        assert_eq!(Tab::Rotating.query_mode(), TabQueryMode::Rotating);
+        let threshold = ContactThreshold::OlderThanSecs(600);
+        assert_eq!(
+            Tab::Runners.query_mode(threshold),
+            RefreshQuery::Progressive
+        );
+        assert_eq!(Tab::Health.query_mode(threshold), RefreshQuery::Full);
+        assert_eq!(Tab::Workers.query_mode(threshold), RefreshQuery::Full);
+        assert_eq!(Tab::Offline.query_mode(threshold), RefreshQuery::Offline);
+        assert_eq!(
+            Tab::Uncontacted.query_mode(threshold),
+            RefreshQuery::Uncontacted(threshold)
+        );
+        assert_eq!(Tab::Empty.query_mode(threshold), RefreshQuery::Empty);
+        assert_eq!(Tab::Rotating.query_mode(threshold), RefreshQuery::Rotating);
     }
 
     #[test]
@@ -3324,7 +2976,7 @@ mod tests {
         assert_eq!(app.next_poll_in_secs(), Some(60));
         app.tick().await;
         assert!(!app.is_loading);
-        assert!(app.pending_search.is_none());
+        assert_eq!(app.last_poll_at, Some(now));
     }
 
     #[test]
@@ -3501,7 +3153,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_execute_search_handles_error() {
+    async fn failed_search_reports_error_and_clears_loading() {
         let client =
             GitLabClient::new("http://127.0.0.1:1".to_string(), "test-token".to_string()).unwrap();
         let conductor = Conductor::new_with_mode(
@@ -3515,7 +3167,8 @@ mod tests {
         };
         let mut app = App::new(conductor, config);
 
-        app.execute_search().await;
+        app.start_search();
+        app.await_pending_search().await;
 
         assert!(app.error_message.is_some());
         assert!(!app.is_loading);
@@ -3770,7 +3423,6 @@ mod tests {
     #[test]
     fn progressive_enrichment_preserves_selection_by_runner_id_after_reordering() {
         let mut app = test_app();
-        app.search_generation = 4;
         app.loaded_tab = Some(Tab::Runners);
         app.sort_key = RunnerSortKey::Version;
         let mut first = test_runner(1, vec![]);
@@ -3791,14 +3443,13 @@ mod tests {
         app.table_state.select(Some(selected_index));
 
         first.version = Some("18.0.0".to_string());
-        app.process_search_update(SearchUpdate {
-            generation: 4,
-            tab: Tab::Runners,
-            kind: SearchUpdateKind::Enrichment(EnrichmentProgress {
+        app.apply_refresh_update(
+            Tab::Runners,
+            RefreshUpdate::Enrichment(EnrichmentProgress {
                 runners: vec![first],
                 metrics: test_outcome(vec![second]).metrics,
             }),
-        });
+        );
 
         assert_eq!(app.selected_runner().map(|runner| runner.id), Some(2));
         assert_eq!(app.table_state.selected(), Some(1));
@@ -3807,49 +3458,36 @@ mod tests {
     #[test]
     fn enrichment_failure_preserves_partial_rows_and_reports_error() {
         let mut app = test_app();
-        app.search_generation = 9;
         app.is_loading = true;
         app.selected_tags = vec!["prod".to_string()];
         app.selected_versions = vec!["17.5.0".to_string()];
         let mut summary = test_runner(1, vec![]);
         summary.version = None;
 
-        app.process_search_update(SearchUpdate {
-            generation: 9,
-            tab: Tab::Runners,
-            kind: SearchUpdateKind::Summaries(test_outcome(vec![summary])),
-        });
+        app.apply_refresh_update(
+            Tab::Runners,
+            RefreshUpdate::Summaries(test_outcome(vec![summary])),
+        );
         assert_eq!(app.selected_tags, vec!["prod"]);
         assert_eq!(app.selected_versions, vec!["17.5.0"]);
 
         let mut metrics = test_outcome(Vec::new()).metrics;
-        metrics.request_counts.detail_requests = 1;
+        metrics.request_counts.detail_requests = 2;
         metrics.request_counts.manager_requests = 1;
-        let mut latest = metrics.clone();
-        latest.request_counts.detail_requests += 1;
-        assert!(app.process_search_updates(vec![
-            SearchUpdate {
-                generation: 9,
-                tab: Tab::Runners,
-                kind: SearchUpdateKind::Enrichment(EnrichmentProgress {
-                    runners: vec![test_runner(1, vec![test_manager(1, "offline")])],
-                    metrics,
-                }),
-            },
-            SearchUpdate {
-                generation: 9,
-                tab: Tab::Runners,
-                kind: SearchUpdateKind::Enrichment(EnrichmentProgress {
-                    runners: vec![test_runner(1, vec![test_manager(1, "online")])],
-                    metrics: latest,
-                }),
-            },
-            SearchUpdate {
-                generation: 9,
-                tab: Tab::Runners,
-                kind: SearchUpdateKind::Failed(anyhow::anyhow!("enrichment disconnected")),
-            },
-        ]));
+        app.apply_refresh_update(
+            Tab::Runners,
+            RefreshUpdate::Enrichment(EnrichmentProgress {
+                runners: vec![
+                    test_runner(1, vec![test_manager(1, "offline")]),
+                    test_runner(1, vec![test_manager(1, "online")]),
+                ],
+                metrics,
+            }),
+        );
+        app.apply_refresh_update(
+            Tab::Runners,
+            RefreshUpdate::Failed(anyhow::anyhow!("enrichment disconnected")),
+        );
 
         assert_eq!(app.raw_runners.len(), 1);
         assert_eq!(app.raw_runners[0].id, 1);
@@ -4002,7 +3640,6 @@ mod tests {
 
         app.start_search();
         app.await_pending_search().await;
-        assert_eq!(app.enrichment_cache.len(), 2);
         assert_eq!(
             app.live_query_metrics
                 .as_ref()
@@ -4168,7 +3805,6 @@ mod tests {
 
         app.start_search();
         app.await_pending_search().await;
-        assert_eq!(app.enrichment_cache.len(), 2);
         first_list.assert_async().await;
         detail_one.assert_async().await;
         managers_one.assert_async().await;
@@ -4189,7 +3825,6 @@ mod tests {
             .await;
         app.start_search();
         app.await_pending_search().await;
-        assert_eq!(app.enrichment_cache.len(), 1);
         assert_eq!(
             app.live_query_metrics
                 .as_ref()
@@ -4263,29 +3898,53 @@ mod tests {
         let mut app = network_test_app(server.url());
         app.start_search();
         app.await_pending_search().await;
-        assert_eq!(app.enrichment_cache.len(), 1);
 
+        let mut replacement = Server::new_async().await;
+        let replacement_list = replacement
+            .mock("GET", "/api/v4/projects/456/runners")
+            .match_query(Matcher::Any)
+            .with_status(200)
+            .with_body(format!("[{}]", list_response_body(1)))
+            .create_async()
+            .await;
+        let replacement_detail = replacement
+            .mock("GET", "/api/v4/runners/1")
+            .with_status(200)
+            .with_body(detail_response_body(1, "17.2.0"))
+            .create_async()
+            .await;
+        let replacement_managers = replacement
+            .mock("GET", "/api/v4/runners/1/managers")
+            .with_status(200)
+            .with_body("[]")
+            .create_async()
+            .await;
         let targets = vec![RunnerTarget {
             kind: RunnerTargetKind::Project,
             id: "456".to_string(),
             label: None,
         }];
+        let host = replacement.url();
         let config = AppConfig {
-            gitlab_host: Some("https://gitlab.example.test".to_string()),
+            gitlab_host: Some(host.clone()),
             gitlab_token: Some("replacement-token".to_string()),
             runner_targets: targets.clone(),
             ..AppConfig::default()
         };
-        let client = GitLabClient::new(
-            "https://gitlab.example.test".to_string(),
-            "replacement-token".to_string(),
-        )
-        .unwrap();
+        let client = GitLabClient::new(host, "replacement-token".to_string()).unwrap();
         let conductor =
             Conductor::new_with_mode(client, RunnerDiscoveryMode::ConfiguredTargets, targets);
         app.install_runtime_configuration(config, conductor);
+        app.start_search();
+        app.await_pending_search().await;
 
-        assert!(app.enrichment_cache.is_empty());
+        let metrics = app.live_query_metrics.as_ref().unwrap();
+        assert_eq!(metrics.reused_enrichments.detail_enrichments, 0);
+        assert_eq!(metrics.reused_enrichments.manager_enrichments, 0);
+        assert_eq!(app.raw_runners[0].version.as_deref(), Some("17.2.0"));
+        replacement_list.assert_async().await;
+        replacement_detail.assert_async().await;
+        replacement_managers.assert_async().await;
         list.assert_async().await;
         detail.assert_async().await;
         managers.assert_async().await;
@@ -4483,7 +4142,6 @@ mod tests {
         assert_eq!(metrics.reused_enrichments.detail_enrichments, 1);
         assert_eq!(metrics.reused_enrichments.manager_enrichments, 1);
         assert_eq!(app.raw_runners[0].version.as_deref(), Some("17.1.0"));
-        assert_eq!(app.enrichment_cache.len(), 1);
 
         retrying_detail.assert_async().await;
         changed_managers.assert_async().await;
@@ -4513,7 +4171,6 @@ mod tests {
     #[test]
     fn progressive_update_rebuilds_projection_and_derived_display_fields() {
         let mut app = test_app();
-        app.search_generation = 12;
         app.loaded_tab = Some(Tab::Runners);
         let mut runner = test_runner(1, vec![]);
         runner.tag_list = vec!["old-tag".to_string()];
@@ -4522,14 +4179,13 @@ mod tests {
         assert_eq!(app.runners[0].formatted_tags, "old-tag");
 
         runner.tag_list = vec!["new-tag".to_string(), "linux".to_string()];
-        app.process_search_update(SearchUpdate {
-            generation: 12,
-            tab: Tab::Runners,
-            kind: SearchUpdateKind::Enrichment(EnrichmentProgress {
+        app.apply_refresh_update(
+            Tab::Runners,
+            RefreshUpdate::Enrichment(EnrichmentProgress {
                 runners: vec![runner],
                 metrics: test_outcome(Vec::new()).metrics,
             }),
-        });
+        );
 
         assert_eq!(app.runners[0].formatted_tags, "new-tag, linux");
         assert_eq!(app.selected_runner().map(|runner| runner.id), Some(1));
