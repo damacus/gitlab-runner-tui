@@ -2,6 +2,11 @@
 
 This project uses **GitHub Issues** for issue tracking.
 
+## Code Design
+
+- Naming. Read [GLOSSARY.md](GLOSSARY.md) when naming runner or dashboard concepts. Name variants for what changes for the caller. For runner queries, distinguish when results arrive from how much data they contain.
+- Consolidation. Before adding a branch for a condition handled elsewhere, compare the triggers and outcomes. Give a shared rule one owner when both paths must change together. For example, translate a closed update channel into a cancellation error at the sender and propagate it through each publishing phase.
+
 ## Local Tooling
 
 - Use `mise install` to install the Rust toolchain and local development tools.
