@@ -2,6 +2,8 @@
 
 Terms for discovering GitLab runners and displaying their state in the dashboard.
 
+The [runner refresh architecture](docs/runner-refresh-architecture.md) shows how these terms fit together.
+
 ## Language
 
 ### Runner
