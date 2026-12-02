@@ -14,7 +14,5 @@ Track work in GitHub Issues. Use the available GitHub tools to find, read and up
 
 ## Session Completion
 
-1. Run the relevant checks. Use `mise run check` when code changes.
-2. Update related GitHub issues and file any follow-up work.
-3. Commit the scoped changes and push the working branch. If the branch has diverged from its upstream, inspect the divergence before reconciling it.
-4. Verify with `git status` that the worktree is clean and the branch is up to date with its upstream. Report what shipped, which checks passed, and any remaining blocker.
+- Run `mise run check` when code changes.
+- A session that changes the repository is complete once its commit is pushed to the remote branch.
