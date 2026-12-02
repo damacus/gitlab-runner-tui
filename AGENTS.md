@@ -1,6 +1,6 @@
 # Agent Instructions
 
-This project uses **GitHub Issues** for issue tracking.
+Track work in GitHub Issues. Use the available GitHub tools to find, read and update issues and pull requests.
 
 ## Code Design
 
@@ -10,41 +10,11 @@ This project uses **GitHub Issues** for issue tracking.
 ## Local Tooling
 
 - Use `mise install` to install the Rust toolchain and local development tools.
-- Use `mise run <task>` for local project commands, including builds, tests, formatting, linting, security checks, and container builds.
-- Do not run `cargo`, `rustup`, or locally installed Rust tools directly.
-- If `mise.toml` does not provide a required local command, add a reusable task before running it.
-- Use `mise tasks` to list the available commands.
+- List project tasks with `mise tasks` and run them with `mise run <task>`. Add missing project commands as reusable tasks in `mise.toml`. Use these tasks in place of direct Rust tool invocations.
 
-## Quick Reference
+## Session Completion
 
-```bash
-gh issue list --state open                  # Find available work
-gh issue view <id>                          # View issue details
-gh issue create --title "<title>" --body "<body>"  # File follow-up work
-gh issue close <id> --comment "<summary>"   # Close finished work
-```
-
-## Landing the Plane (Session Completion)
-
-**When ending a work session**, you MUST complete ALL steps below. Work is NOT complete until `git push` succeeds.
-
-**MANDATORY WORKFLOW:**
-
-1. **File issues for remaining work** - Create issues for anything that needs follow-up
-2. **Run quality gates** (if code changed) - Tests, linters, builds
-3. **Update issue status** - Close finished work, update in-progress items
-4. **PUSH TO REMOTE** - This is MANDATORY:
-   ```bash
-   git pull --rebase
-   git push
-   git status  # MUST show "up to date with origin"
-   ```
-5. **Clean up** - Clear stashes, prune remote branches
-6. **Verify** - All changes committed AND pushed
-7. **Hand off** - Provide context for next session
-
-**CRITICAL RULES:**
-- Work is NOT complete until `git push` succeeds
-- NEVER stop before pushing - that leaves work stranded locally
-- NEVER say "ready to push when you are" - YOU must push
-- If push fails, resolve and retry until it succeeds
+1. Run the relevant checks. Use `mise run check` when code changes.
+2. Update related GitHub issues and file any follow-up work.
+3. Commit the scoped changes and push the working branch. If the branch has diverged from its upstream, inspect the divergence before reconciling it.
+4. Verify with `git status` that the worktree is clean and the branch is up to date with its upstream. Report what shipped, which checks passed, and any remaining blocker.
