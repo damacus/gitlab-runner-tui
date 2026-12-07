@@ -136,6 +136,11 @@ pub struct EnrichmentProgress {
     pub metrics: LiveQueryMetrics,
 }
 
+pub enum RunnerQueryProgress {
+    Summaries(QueryOutcome),
+    Enrichment(EnrichmentProgress),
+}
+
 #[derive(Default)]
 pub struct RunnerEnrichmentCache {
     scope: Option<RunnerFilters>,
@@ -192,18 +197,6 @@ struct PendingRunnerEnrichment {
     base: Runner,
     available: EnrichmentProfile,
     missing: EnrichmentProfile,
-}
-
-impl RunnerEnrichmentCache {
-    #[cfg(test)]
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    #[cfg(test)]
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
 }
 
 /// Returns true when an anyhow error wraps a reqwest 403 Forbidden response.
@@ -280,7 +273,7 @@ impl Conductor {
     ///
     /// Discovery, requested manager observations and filter-dependent detail must succeed.
     /// Optional detail failures retain list data, so successful metrics do not guarantee
-    /// that every returned row has detail fields. See `stream_runner_summary_enrichment`
+    /// that every returned row has detail fields. See `stream_runner_refresh`
     /// for the stricter streaming contract.
     pub async fn fetch_runners_with_profile_and_metrics(
         &self,
@@ -353,7 +346,7 @@ impl Conductor {
         })
     }
 
-    /// Fetches list-only rows suitable for `stream_runner_summary_enrichment`.
+    /// Fetches list-only rows.
     /// Filters that require detail or manager requests must use
     /// `fetch_runners_with_profile_and_metrics` instead.
     pub async fn fetch_runner_summaries_with_metrics(
@@ -367,19 +360,47 @@ impl Conductor {
             .await
     }
 
-    /// Publishes reusable enrichments together, then publishes each network result as it finishes.
-    ///
-    /// The caller retains the initial summary rows while applying individual updates. Returning
-    /// false from `publish` stops enrichment and returns the partially enriched outcome/cache.
-    /// Failed enrichment returns an error; already published rows remain available for display,
-    /// but must not be treated as a complete filtered result. Successful completion applies all
-    /// client-side filters and returns the final request counts.
-    pub async fn stream_runner_summary_enrichment<F, Fut>(
+    /// Publishes summaries, reusable enrichments and then individual network results.
+    /// A failed or cancelled refresh yields no replacement cache.
+    pub async fn stream_runner_refresh<F, Fut>(
+        &self,
+        filters: RunnerFilters,
+        cache: Arc<RunnerEnrichmentCache>,
+        mut publish: F,
+    ) -> Result<CachedQueryOutcome>
+    where
+        F: FnMut(RunnerQueryProgress) -> Fut,
+        Fut: Future<Output = bool>,
+    {
+        let discovery_filters = RunnerFilters {
+            tag_list: filters.tag_list.clone(),
+            status: filters.status.clone(),
+            runner_type: filters.runner_type.clone(),
+            paused: filters.paused,
+            ..RunnerFilters::default()
+        };
+        let summaries = self
+            .fetch_runner_summaries_with_metrics(discovery_filters.clone())
+            .await?;
+        if !publish(RunnerQueryProgress::Summaries(summaries.clone())).await {
+            anyhow::bail!("Runner refresh cancelled");
+        }
+
+        self.stream_runner_summary_enrichment(
+            summaries,
+            filters,
+            discovery_filters,
+            cache,
+            |progress| publish(RunnerQueryProgress::Enrichment(progress)),
+        )
+        .await
+    }
+
+    async fn stream_runner_summary_enrichment<F, Fut>(
         &self,
         summaries: QueryOutcome,
         filters: RunnerFilters,
         cache_scope: RunnerFilters,
-        profile: QueryProfile,
         cache: Arc<RunnerEnrichmentCache>,
         mut publish: F,
     ) -> Result<CachedQueryOutcome>
@@ -393,7 +414,7 @@ impl Conductor {
         let started_at = summaries.metrics.started_at;
         let mut request_counts = summaries.metrics.request_counts;
         let mut reused_enrichments = EnrichmentReuseCounts::default();
-        let required_profile = profile
+        let required_profile = QueryProfile::Full
             .enrichment()
             .union(EnrichmentProfile::for_filters(&filters));
         let all_runners_fell_back = summaries.all_runners_fell_back;
@@ -441,15 +462,13 @@ impl Conductor {
                 }
             }
 
-            let publishing_open = if pending.is_empty() || reused_indices.is_empty() {
-                // A fully cached refresh can publish its filtered results immediately.
-                true
-            } else {
+            // A fully cached refresh can publish its filtered results immediately.
+            if !pending.is_empty() && !reused_indices.is_empty() {
                 let reused_runners = reused_indices
                     .into_iter()
                     .filter_map(|index| runners.get(index).cloned())
                     .collect();
-                publish(EnrichmentProgress {
+                if !publish(EnrichmentProgress {
                     runners: reused_runners,
                     metrics: self.success_metrics(
                         started_at,
@@ -459,7 +478,10 @@ impl Conductor {
                     ),
                 })
                 .await
-            };
+                {
+                    anyhow::bail!("Runner refresh cancelled");
+                }
+            }
 
             let enrichment_permits = Arc::new(Semaphore::new(self.max_enrichment_requests));
             let enrichments = stream::iter(pending.into_iter().map(|pending| {
@@ -485,44 +507,42 @@ impl Conductor {
             .buffer_unordered(self.max_enrichment_requests);
             tokio::pin!(enrichments);
 
-            if publishing_open {
-                while let Some((index, summary, available, missing, mut result)) =
-                    enrichments.next().await
-                {
-                    result.require(missing)?;
-                    if let Some(runner) = runners.get_mut(index) {
-                        runner.clone_from(&result.runner);
-                    }
-                    if missing.detail {
-                        request_counts.detail_requests += 1;
-                    }
-                    if missing.managers {
-                        request_counts.manager_requests += 1;
-                    }
-                    let available = available.union(result.succeeded);
-                    if !available.is_empty() {
-                        next_cache.entries.insert(
-                            summary.id,
-                            Arc::new(CachedEnrichment {
-                                summary,
-                                enriched: result.runner.clone(),
-                                available,
-                            }),
-                        );
-                    }
+            while let Some((index, summary, available, missing, mut result)) =
+                enrichments.next().await
+            {
+                result.require(missing)?;
+                if let Some(runner) = runners.get_mut(index) {
+                    runner.clone_from(&result.runner);
+                }
+                if missing.detail {
+                    request_counts.detail_requests += 1;
+                }
+                if missing.managers {
+                    request_counts.manager_requests += 1;
+                }
+                let available = available.union(result.succeeded);
+                if !available.is_empty() {
+                    next_cache.entries.insert(
+                        summary.id,
+                        Arc::new(CachedEnrichment {
+                            summary,
+                            enriched: result.runner.clone(),
+                            available,
+                        }),
+                    );
+                }
 
-                    let progress = EnrichmentProgress {
-                        runners: vec![result.runner],
-                        metrics: self.success_metrics(
-                            started_at,
-                            runners.len(),
-                            request_counts.clone(),
-                            reused_enrichments.clone(),
-                        ),
-                    };
-                    if !publish(progress).await {
-                        break;
-                    }
+                let progress = EnrichmentProgress {
+                    runners: vec![result.runner],
+                    metrics: self.success_metrics(
+                        started_at,
+                        runners.len(),
+                        request_counts.clone(),
+                        reused_enrichments.clone(),
+                    ),
+                };
+                if !publish(progress).await {
+                    anyhow::bail!("Runner refresh cancelled");
                 }
             }
         }
