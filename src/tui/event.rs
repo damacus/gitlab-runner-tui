@@ -1,4 +1,4 @@
-use futures::{Stream, StreamExt};
+use futures_util::{Stream, StreamExt};
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -212,7 +212,7 @@ async fn run_event_producer<S>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures::stream;
+    use futures_util::stream;
     use std::{
         pin::Pin,
         task::{Context, Poll},
