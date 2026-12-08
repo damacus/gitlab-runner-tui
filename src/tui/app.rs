@@ -246,6 +246,7 @@ pub struct SettingsDraft {
     pub poll_interval_input: String,
     pub poll_timeout_input: String,
     max_enrichment_requests: usize,
+    graphql_managers: bool,
     pub rotation_wait: RotationWaitConfig,
     pub selected_field: SettingsField,
 }
@@ -263,6 +264,7 @@ impl SettingsDraft {
             poll_interval_input: config.poll_interval_secs.to_string(),
             poll_timeout_input: config.poll_timeout_secs.to_string(),
             max_enrichment_requests: config.max_enrichment_requests,
+            graphql_managers: config.graphql_managers,
             rotation_wait: config.rotation_wait.clone(),
             selected_field: SettingsField::Host,
         }
@@ -290,6 +292,7 @@ impl SettingsDraft {
             poll_interval_secs,
             poll_timeout_secs,
             max_enrichment_requests: self.max_enrichment_requests,
+            graphql_managers: self.graphql_managers,
             gitlab_host: Some(self.host.trim().to_string()),
             gitlab_token: Some(self.token.trim().to_string()),
             discovery_mode: self.discovery_mode,
@@ -658,12 +661,7 @@ impl App {
             RunnerDiscoveryMode::ConfiguredTargets => RunnerDiscoveryMode::AllRunners,
         };
         self.config.discovery_mode = next;
-        self.conductor = Conductor::new_with_mode_and_enrichment_limit(
-            self.conductor.client().clone(),
-            next,
-            self.config.runner_targets.clone(),
-            self.config.max_enrichment_requests,
-        );
+        self.conductor = Conductor::from_config(self.conductor.client().clone(), &self.config);
         self.settings_draft.discovery_mode = next;
         self.loaded_tab = None;
         self.refresh.reset();
@@ -1433,12 +1431,7 @@ impl App {
                 .context("GitLab token is required")?;
 
             let client = GitLabClient::new(host.clone(), token.clone())?;
-            let conductor = Conductor::new_with_mode_and_enrichment_limit(
-                client,
-                new_config.discovery_mode,
-                new_config.runner_targets.clone(),
-                new_config.max_enrichment_requests,
-            );
+            let conductor = Conductor::from_config(client, &new_config);
             conductor.validate_token().await?;
             credentials::save_config(&new_config, &host, &token)?;
             Ok::<(AppConfig, Conductor), anyhow::Error>((new_config, conductor))
@@ -2280,9 +2273,10 @@ mod tests {
     }
 
     #[test]
-    fn settings_draft_preserves_config_only_enrichment_limit() {
+    fn settings_draft_preserves_config_only_enrichment_settings() {
         let config = AppConfig {
             max_enrichment_requests: 12,
+            graphql_managers: true,
             ..AppConfig::default()
         };
 
@@ -2290,6 +2284,7 @@ mod tests {
         let validated = draft.validate().unwrap();
 
         assert_eq!(validated.max_enrichment_requests, 12);
+        assert!(validated.graphql_managers);
     }
 
     fn test_runner(id: u64, managers: Vec<RunnerManager>) -> Runner {

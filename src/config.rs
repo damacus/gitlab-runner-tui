@@ -70,6 +70,7 @@ pub struct AppConfig {
     pub poll_interval_secs: u64,
     pub poll_timeout_secs: u64,
     pub max_enrichment_requests: usize,
+    pub graphql_managers: bool,
     pub gitlab_host: Option<String>,
     pub gitlab_token: Option<String>,
     pub discovery_mode: RunnerDiscoveryMode,
@@ -104,6 +105,7 @@ impl std::fmt::Debug for AppConfig {
         f.debug_struct("AppConfig")
             .field("poll_interval_secs", &self.poll_interval_secs)
             .field("poll_timeout_secs", &self.poll_timeout_secs)
+            .field("graphql_managers", &self.graphql_managers)
             .field("max_enrichment_requests", &self.max_enrichment_requests)
             .field("gitlab_host", &self.gitlab_host)
             .field(
@@ -123,6 +125,7 @@ impl Default for AppConfig {
             poll_interval_secs: 30,
             poll_timeout_secs: 1800,
             max_enrichment_requests: DEFAULT_MAX_ENRICHMENT_REQUESTS,
+            graphql_managers: false,
             gitlab_host: None,
             gitlab_token: None,
             discovery_mode: RunnerDiscoveryMode::AllRunners,
@@ -855,6 +858,7 @@ mod tests {
             poll_interval_secs: 30,
             poll_timeout_secs: 1800,
             max_enrichment_requests: DEFAULT_MAX_ENRICHMENT_REQUESTS,
+            graphql_managers: false,
             gitlab_host: Some("https://gitlab.com".to_string()),
             gitlab_token: Some("glpat-secret-token".to_string()),
             discovery_mode: RunnerDiscoveryMode::ConfiguredTargets,
