@@ -110,7 +110,7 @@ use config::{
 };
 use jiff::{tz::TimeZone, Timestamp};
 use models::runner::{parse_stale_cutoff, ContactThreshold, RunnerFilters};
-use ratatui::Terminal;
+use ratatui_core::terminal::Terminal;
 use reqwest::StatusCode;
 use rotation_wait::{RotationWaitOptions, RotationWaitState};
 use std::{env, io, io::Write, path::PathBuf};
@@ -2040,7 +2040,7 @@ mod tests {
 
     async fn run_tui_until_terminal_failure<S>(reader: S) -> (anyhow::Error, CleanupTerminal)
     where
-        S: futures::Stream<Item = std::io::Result<termina::Event>> + Send + Unpin + 'static,
+        S: futures_util::Stream<Item = std::io::Result<termina::Event>> + Send + Unpin + 'static,
     {
         let output = CleanupTerminal::new(false);
         let output_state = output.clone();
@@ -2125,7 +2125,8 @@ mod tests {
 
     #[tokio::test]
     async fn terminal_read_error_restores_terminal_before_returning_error() {
-        let reader = futures::stream::iter([Err(std::io::Error::other("terminal read failed"))]);
+        let reader =
+            futures_util::stream::iter([Err(std::io::Error::other("terminal read failed"))]);
 
         let (error, output) = run_tui_until_terminal_failure(reader).await;
 
@@ -2137,7 +2138,7 @@ mod tests {
 
     #[tokio::test]
     async fn terminal_stream_eof_restores_terminal_before_returning_error() {
-        let reader = futures::stream::empty::<std::io::Result<termina::Event>>();
+        let reader = futures_util::stream::empty::<std::io::Result<termina::Event>>();
 
         let (error, output) = run_tui_until_terminal_failure(reader).await;
 
@@ -2150,7 +2151,7 @@ mod tests {
         stopped: std::sync::Arc<std::sync::atomic::AtomicBool>,
     }
 
-    impl futures::Stream for StopAwarePendingStream {
+    impl futures_util::Stream for StopAwarePendingStream {
         type Item = std::io::Result<termina::Event>;
 
         fn poll_next(

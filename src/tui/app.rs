@@ -20,7 +20,7 @@ use crate::time::{
 };
 use anyhow::{Context, Result};
 use jiff::Timestamp;
-use ratatui::widgets::{ListState, ScrollbarState, TableState};
+use ratatui_widgets::{list::ListState, scrollbar::ScrollbarState, table::TableState};
 use reqwest::Url;
 use std::collections::HashMap;
 use std::fmt;

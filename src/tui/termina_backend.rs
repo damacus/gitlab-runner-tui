@@ -9,10 +9,10 @@
 use std::fmt::{self, Write as FmtWrite};
 use std::io::{self, Write};
 
-use ratatui::backend::{Backend, ClearType, WindowSize};
-use ratatui::buffer::{Cell, CellWidth};
-use ratatui::layout::{Position, Size};
-use ratatui::style::{Color, Modifier};
+use ratatui_core::backend::{Backend, ClearType, WindowSize};
+use ratatui_core::buffer::{Cell, CellWidth};
+use ratatui_core::layout::{Position, Size};
+use ratatui_core::style::{Color, Modifier};
 use termina::escape::csi::{
     Csi, Cursor, DecPrivateMode, DecPrivateModeCode, Edit, EraseInDisplay, EraseInLine, Mode, Sgr,
     SgrAttributes, SgrModifiers,
@@ -362,8 +362,8 @@ mod tests {
     use std::num::NonZeroU16;
     use std::time::Duration;
 
-    use ratatui::buffer::{Cell, CellDiffOption};
-    use ratatui::style::Style;
+    use ratatui_core::buffer::{Cell, CellDiffOption};
+    use ratatui_core::style::Style;
     use termina::escape::csi::Csi;
     use termina::EventReader;
 

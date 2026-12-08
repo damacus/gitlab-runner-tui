@@ -12,7 +12,7 @@ use crate::models::runner::{
 };
 use crate::time::{elapsed_millis, now};
 use anyhow::{Context, Result};
-use futures::{
+use futures_util::{
     stream::{self, StreamExt},
     TryStreamExt,
 };

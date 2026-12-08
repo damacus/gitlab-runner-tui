@@ -9,15 +9,18 @@ use crate::tui::{
     },
     styles,
 };
-use ratatui::{
+use ratatui_core::{
     layout::{Alignment, Constraint, Layout, Margin, Rect},
     style::{Color, Modifier, Style},
-    text::{Line, Span},
-    widgets::{
-        Cell, Clear, HighlightSpacing, List, ListItem, Paragraph, Row, Scrollbar,
-        ScrollbarOrientation, ScrollbarState, Table, Wrap,
-    },
-    Frame,
+    terminal::Frame,
+    text::{Line, Span, Text},
+};
+use ratatui_widgets::{
+    clear::Clear,
+    list::{List, ListItem},
+    paragraph::{Paragraph, Wrap},
+    scrollbar::{Scrollbar, ScrollbarOrientation, ScrollbarState},
+    table::{Cell, HighlightSpacing, Row, Table, TableState},
 };
 use std::ops::Range;
 
@@ -638,7 +641,7 @@ fn render_runner_table(app: &mut App, frame: &mut Frame, area: Rect, rotating: b
 
     let col_idx = sort_column_index(rotating, active_tab, active_sort);
     app.table_state.select_column(col_idx);
-    let mut viewport_state = ratatui::widgets::TableState::new()
+    let mut viewport_state = TableState::new()
         .with_selected(
             app.table_state
                 .selected()
@@ -738,7 +741,7 @@ fn render_workers_table(app: &mut App, frame: &mut Frame, area: Rect) {
 
     let col_idx = sort_column_index(false, Tab::Workers, app.effective_sort_key());
     app.table_state.select_column(col_idx);
-    let mut viewport_state = ratatui::widgets::TableState::new()
+    let mut viewport_state = TableState::new()
         .with_selected(
             app.table_state
                 .selected()
@@ -802,7 +805,7 @@ fn render_runner_detail(app: &App, frame: &mut Frame, area: Rect) {
     } else {
         let prefix = "Tags: ";
         let prefix_len = prefix.len();
-        let mut lines: Vec<ratatui::text::Line> = Vec::new();
+        let mut lines: Vec<Line> = Vec::new();
         let mut current_line = prefix.to_string();
 
         // ⚡ Bolt: Hoist invariant string allocation outside of the loop
@@ -812,15 +815,15 @@ fn render_runner_detail(app: &App, frame: &mut Frame, area: Rect) {
             let sep = if i == 0 { "" } else { ", " };
             let added_len = sep.len() + tag.len();
             if i > 0 && current_line.len() + added_len > inner_width {
-                lines.push(ratatui::text::Line::from(std::mem::take(&mut current_line)));
+                lines.push(Line::from(std::mem::take(&mut current_line)));
                 current_line.push_str(&indent);
             } else {
                 current_line.push_str(sep);
             }
             current_line.push_str(tag);
         }
-        lines.push(ratatui::text::Line::from(current_line));
-        vec![ListItem::new(ratatui::text::Text::from(lines))]
+        lines.push(Line::from(current_line));
+        vec![ListItem::new(Text::from(lines))]
     };
 
     let display_type = match runner.runner_type.as_str() {
@@ -980,9 +983,9 @@ fn render_filter_popup(app: &mut App, frame: &mut Frame) {
     } else if app.tag_search_input.is_empty() {
         styles::muted_style()
     } else {
-        ratatui::style::Style::default()
+        Style::default()
     };
-    let search_widget = ratatui::widgets::Paragraph::new(search_text)
+    let search_widget = Paragraph::new(search_text)
         .style(search_style)
         .block(if search_focused {
             styles::focused_block(search_title)
@@ -1637,7 +1640,7 @@ mod tests {
     use crate::models::runner::Runner;
     use crate::tui::app::{HealthSummary, ManagerRow};
     use insta::assert_snapshot;
-    use ratatui::{backend::TestBackend, buffer::Buffer, Terminal};
+    use ratatui_core::{backend::TestBackend, buffer::Buffer, terminal::Terminal};
     use regex::Regex;
     use std::time::Instant;
 
