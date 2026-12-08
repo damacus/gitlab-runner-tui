@@ -256,12 +256,7 @@ async fn run(args: Args) -> Result<()> {
 
     let conductor = if args.demo {
         let client = GitLabClient::new(DEMO_HOST.to_string(), "demo-token".to_string())?;
-        let mut c = Conductor::new_with_mode_and_enrichment_limit(
-            client,
-            config.discovery_mode,
-            config.runner_targets.clone(),
-            config.max_enrichment_requests,
-        );
+        let mut c = Conductor::from_config(client, &config);
         c.demo_mode = true;
         c
     } else {
@@ -269,12 +264,7 @@ async fn run(args: Args) -> Result<()> {
         config = resolved_config;
         if is_command_mode {
             let client = GitLabClient::new(host, token)?;
-            Conductor::new_with_mode_and_enrichment_limit(
-                client,
-                config.discovery_mode,
-                config.runner_targets.clone(),
-                config.max_enrichment_requests,
-            )
+            Conductor::from_config(client, &config)
         } else {
             let (conductor, resolved_config) =
                 bootstrap_interactive_conductor(host, token, config.clone()).await?;
@@ -575,12 +565,7 @@ where
         config.gitlab_host = Some(host.clone());
         config.gitlab_token = Some(token.clone());
         let client = GitLabClient::new(host.clone(), token.clone())?;
-        let conductor = Conductor::new_with_mode_and_enrichment_limit(
-            client,
-            config.discovery_mode,
-            config.runner_targets.clone(),
-            config.max_enrichment_requests,
-        );
+        let conductor = Conductor::from_config(client, &config);
 
         match validate_interactive_credentials(&conductor).await {
             Ok(()) => return Ok((conductor, config)),

@@ -267,6 +267,11 @@ id = "my-org/application"
 `max_enrichment_requests` controls concurrent runner-detail and manager requests. The default is
 `10`; accepted values are `2` through `64`.
 
+Set `graphql_managers = true` at the top level of your TOML config to batch manager lookups
+for up to eight runners per request. The TUI and CLI use REST for discovery, runner detail
+and any manager list that GraphQL cannot return in full. The manager request count includes
+GraphQL batches and REST lookups. The default is `false`.
+
 The application does not discover `config.toml` or `.env` files from the current directory. Select
 another file explicitly:
 
