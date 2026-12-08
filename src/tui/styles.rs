@@ -1,8 +1,8 @@
-use ratatui::{
+use ratatui_core::{
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, BorderType},
 };
+use ratatui_widgets::{block::Block, borders::BorderType};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChipKind {
