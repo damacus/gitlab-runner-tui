@@ -120,6 +120,23 @@ The token prompt is masked. Outside Docker, the application stores the token in 
 Windows Credential Manager, or Secret Service on Linux and other Unix desktops. The configuration
 file stores only non-secret settings.
 
+### Reuse a glab OAuth login
+
+The development build can use a login saved by the GitLab CLI. Install glab on
+the same machine and sign in to the same hostname before running the dashboard:
+
+```sh
+glab auth login --hostname gitlab.example.com --web
+gitlab-runner-tui --host https://gitlab.example.com --glab-auth
+```
+
+Use `--device` with glab when the machine has no local browser. Set
+`--glab-auth` on each invocation, including `auth status` when checking the
+login. The TUI keeps the access token in memory and obtains replacements from
+glab. The standard `GITLAB_TOKEN` workflow remains available for CI. On an
+admin account, confirm the dashboard actually uses `all` discovery. A GitLab
+403 can cause the runner query to fall back to `visible` discovery.
+
 ### 3. Choose a discovery mode
 
 | Mode | Use it when | GitLab endpoint |

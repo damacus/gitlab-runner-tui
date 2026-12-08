@@ -170,6 +170,10 @@ struct Args {
     #[arg(long, env("GITLAB_HOST"), global = true)]
     host: Option<String>,
 
+    /// Use the saved glab login for this invocation
+    #[arg(long, global = true, conflicts_with = "demo")]
+    glab_auth: bool,
+
     /// Load configuration from this explicitly trusted file instead of the canonical user config
     #[arg(long, value_name = "PATH", global = true)]
     config: Option<PathBuf>,
@@ -199,6 +203,7 @@ impl std::fmt::Debug for Args {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Args")
             .field("host", &self.host)
+            .field("glab_auth", &self.glab_auth)
             .field("config", &self.config)
             .field("dotenv", &self.dotenv)
             .field("command", &self.command)
@@ -231,12 +236,19 @@ async fn run(args: Args) -> Result<()> {
         None => AppConfig::load()?,
     };
     if let Some(CliCommand::Auth { command }) = args.command {
+        if args.glab_auth {
+            return run_glab_auth_command(command, &args, &config).await;
+        }
         run_auth_command(command, &args, &config)?;
         return Ok(());
     }
     validate_cli_args(&args)?;
     config.validate_enrichment_request_limit()?;
-    if !args.demo && args.config.is_none() && env::var_os("GITLAB_TOKEN").is_none() {
+    if !args.demo
+        && !args.glab_auth
+        && args.config.is_none()
+        && env::var_os("GITLAB_TOKEN").is_none()
+    {
         let host = resolve_gitlab_host(&args, &config, gitlab_environment("GITLAB_HOST"));
         credentials::migrate_legacy_config_token(&config, &host)?;
     }
@@ -264,6 +276,20 @@ async fn run(args: Args) -> Result<()> {
         );
         c.demo_mode = true;
         c
+    } else if args.glab_auth {
+        let host = resolve_gitlab_host(&args, &config, gitlab_environment("GITLAB_HOST"));
+        let client = GitLabClient::with_glab_auth(&host).await?;
+        if !is_command_mode {
+            client.validate_token().await?;
+        }
+        config.gitlab_host = Some(host);
+        config.gitlab_token = None;
+        Conductor::new_with_mode_and_enrichment_limit(
+            client,
+            config.discovery_mode,
+            config.runner_targets.clone(),
+            config.max_enrichment_requests,
+        )
     } else {
         let (host, token, resolved_config) = resolve_runtime_settings(&args, config.clone())?;
         config = resolved_config;
@@ -322,6 +348,28 @@ async fn run(args: Args) -> Result<()> {
         app.start_search();
     }
     run_tui(app).await
+}
+
+async fn run_glab_auth_command(
+    command: AuthCommand,
+    args: &Args,
+    config: &AppConfig,
+) -> Result<()> {
+    let host = resolve_gitlab_host(args, config, gitlab_environment("GITLAB_HOST"));
+    match command {
+        AuthCommand::Status => {
+            GitLabClient::with_glab_auth(&host)
+                .await?
+                .validate_token()
+                .await?;
+            println!("GitLab host: {host}");
+            println!("Token source: saved glab login");
+        }
+        AuthCommand::Logout => {
+            println!("This login is shared with glab. Use glab auth logout to remove it.");
+        }
+    }
+    Ok(())
 }
 
 fn run_auth_command(command: AuthCommand, args: &Args, config: &AppConfig) -> Result<()> {
@@ -1633,6 +1681,7 @@ mod tests {
     #[test]
     fn resolves_runtime_settings_from_config_for_interactive_mode() {
         let args = Args {
+            glab_auth: false,
             command: None,
             host: None,
             config: None,
@@ -1664,6 +1713,7 @@ mod tests {
     #[test]
     fn resolves_runtime_settings_from_keychain_when_other_sources_are_empty() {
         let args = Args {
+            glab_auth: false,
             command: Some(CliCommand::Fetch { summary: false }),
             host: Some("https://gitlab.example.com".to_string()),
             config: None,
@@ -1694,6 +1744,7 @@ mod tests {
     #[test]
     fn resolves_effective_host_in_runtime_precedence_order() {
         let args = Args {
+            glab_auth: false,
             command: None,
             host: Some("https://cli.example.com".to_string()),
             config: None,
@@ -1739,6 +1790,7 @@ mod tests {
     #[test]
     fn environment_token_does_not_access_the_keychain() {
         let args = Args {
+            glab_auth: false,
             command: Some(CliCommand::Fetch { summary: false }),
             host: None,
             config: None,
@@ -1764,6 +1816,7 @@ mod tests {
     #[test]
     fn command_mode_requires_token_when_not_configured() {
         let args = Args {
+            glab_auth: false,
             command: Some(CliCommand::Fetch { summary: false }),
             host: None,
             config: None,
@@ -1784,6 +1837,7 @@ mod tests {
     #[test]
     fn command_mode_allows_missing_runner_targets() {
         let args = Args {
+            glab_auth: false,
             command: Some(CliCommand::Fetch { summary: false }),
             host: None,
             config: None,
@@ -1811,6 +1865,7 @@ mod tests {
     #[test]
     fn command_mode_rejects_invalid_rotation_wait_config() {
         let args = Args {
+            glab_auth: false,
             command: Some(CliCommand::Rotating { wait: true }),
             host: None,
             config: None,

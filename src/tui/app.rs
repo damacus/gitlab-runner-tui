@@ -1396,6 +1396,10 @@ impl App {
         }
     }
 
+    pub const fn uses_glab_auth(&self) -> bool {
+        self.conductor.client().uses_glab_auth()
+    }
+
     pub fn refresh_local_benchmarks(&mut self) {
         self.local_benchmarks = Some(benchmark_runner_processing(
             &self.raw_runners,
@@ -1422,17 +1426,21 @@ impl App {
 
     async fn save_settings(&mut self) {
         let result = async {
-            let new_config = self.settings_draft.validate()?;
+            let mut new_config = self.settings_draft.validate()?;
             let host = new_config
                 .gitlab_host
                 .clone()
                 .context("GitLab host is required")?;
-            let token = new_config
-                .gitlab_token
-                .clone()
-                .context("GitLab token is required")?;
-
-            let client = GitLabClient::new(host.clone(), token.clone())?;
+            let client = if self.uses_glab_auth() {
+                new_config.gitlab_token = None;
+                GitLabClient::with_glab_auth(&host).await?
+            } else {
+                let token = new_config
+                    .gitlab_token
+                    .clone()
+                    .context("GitLab token is required")?;
+                GitLabClient::new(host.clone(), token)?
+            };
             let conductor = Conductor::new_with_mode_and_enrichment_limit(
                 client,
                 new_config.discovery_mode,
@@ -1440,7 +1448,16 @@ impl App {
                 new_config.max_enrichment_requests,
             );
             conductor.validate_token().await?;
-            credentials::save_config(&new_config, &host, &token)?;
+            if let Some(token) = &new_config.gitlab_token {
+                credentials::save_config(&new_config, &host, token)?;
+            } else {
+                let previous = AppConfig::load()?;
+                let mut persisted = new_config.clone();
+                if previous.gitlab_host == persisted.gitlab_host {
+                    persisted.gitlab_token = previous.gitlab_token;
+                }
+                persisted.save_to_canonical_path()?;
+            }
             Ok::<(AppConfig, Conductor), anyhow::Error>((new_config, conductor))
         }
         .await;

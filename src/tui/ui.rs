@@ -1208,7 +1208,9 @@ fn render_connection_section(app: &App, frame: &mut Frame, area: Rect) {
         RunnerDiscoveryMode::ConfiguredTargets => "Targets",
     };
     let is_token_selected = app.settings_draft.selected_field == SettingsField::Token;
-    let token_display = if app.settings_draft.token.is_empty() {
+    let token_display = if app.uses_glab_auth() {
+        "Saved glab login".to_string()
+    } else if app.settings_draft.token.is_empty() {
         "-".to_string()
     } else {
         "•".repeat(app.settings_draft.token.chars().count().min(24))

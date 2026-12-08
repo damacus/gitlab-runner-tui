@@ -4,12 +4,13 @@ use crate::models::runner::{Runner, RunnerFilters};
 use crate::time::{now, parse_rfc2822};
 use anyhow::{Context, Result};
 use reqwest::{
-    header::{HeaderMap, HeaderValue, LINK, RETRY_AFTER},
+    header::{HeaderMap, HeaderValue, AUTHORIZATION, LINK, RETRY_AFTER},
     Client, Method, RequestBuilder, Response, StatusCode, Url,
 };
 use std::{
     fmt::Write as _,
     net::IpAddr,
+    sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -49,6 +50,7 @@ impl RunnerPage {
 pub struct GitLabClient {
     client: Client,
     host: String,
+    glab_auth: Option<Arc<tokio::sync::Mutex<HeaderValue>>>,
 }
 
 impl GitLabClient {
@@ -77,6 +79,28 @@ impl GitLabClient {
         auth_value.set_sensitive(true);
         headers.insert("private-token", auth_value);
 
+        Self::build(host, headers, None)
+    }
+
+    pub async fn with_glab_auth(host: &str) -> Result<Self> {
+        let host = normalize_host(host, false)?;
+        let token = crate::credentials::glab_bearer_header(&Url::parse(&host)?).await?;
+        Self::build(
+            host,
+            HeaderMap::new(),
+            Some(Arc::new(tokio::sync::Mutex::new(token))),
+        )
+    }
+
+    pub const fn uses_glab_auth(&self) -> bool {
+        self.glab_auth.is_some()
+    }
+
+    fn build(
+        host: String,
+        headers: HeaderMap,
+        glab_auth: Option<Arc<tokio::sync::Mutex<HeaderValue>>>,
+    ) -> Result<Self> {
         let client = Client::builder()
             .timeout(std::time::Duration::from_secs(10))
             // A redirect must never forward the custom GitLab credential header.
@@ -87,7 +111,11 @@ impl GitLabClient {
             .build()
             .context("Failed to build reqwest client")?;
 
-        Ok(Self { client, host })
+        Ok(Self {
+            client,
+            host,
+            glab_auth,
+        })
     }
 
     fn request(&self, method: Method, endpoint: &str) -> RequestBuilder {
@@ -105,11 +133,8 @@ impl GitLabClient {
         operation: &str,
     ) -> Result<Response> {
         for attempt in 1..=GET_MAX_ATTEMPTS {
-            let attempt_request = request
-                .try_clone()
-                .context("Failed to clone idempotent GitLab GET request")?;
-            let response = attempt_request
-                .send()
+            let response = self
+                .send_authenticated_get(&request)
                 .await
                 .with_context(|| format!("Failed to send GitLab GET request for {operation}"))?;
             let status = response.status();
@@ -138,6 +163,41 @@ impl GitLabClient {
         }
 
         anyhow::bail!("GitLab GET request for {operation} exhausted its retry attempts")
+    }
+
+    async fn send_authenticated_get(&self, request: &RequestBuilder) -> Result<Response> {
+        let attempt = request
+            .try_clone()
+            .context("Failed to clone GitLab GET request")?;
+        let Some(glab_auth) = &self.glab_auth else {
+            return Ok(attempt.send().await?);
+        };
+
+        let token_used = glab_auth.lock().await.clone();
+        let response = attempt
+            .header(AUTHORIZATION, token_used.clone())
+            .send()
+            .await?;
+        if response.status() != StatusCode::UNAUTHORIZED {
+            return Ok(response);
+        }
+
+        // Share the replacement across concurrent enrichment requests.
+        let mut token = glab_auth.lock().await;
+        if *token == token_used {
+            let refreshed =
+                crate::credentials::glab_bearer_header(&Url::parse(&self.host)?).await?;
+            if refreshed == token_used {
+                return Ok(response);
+            }
+            *token = refreshed;
+        }
+        let refreshed = token.clone();
+        drop(token);
+        let retry = request
+            .try_clone()
+            .context("Failed to clone GitLab GET request")?;
+        Ok(retry.header(AUTHORIZATION, refreshed).send().await?)
     }
 
     pub async fn validate_token(&self) -> Result<()> {
@@ -513,6 +573,28 @@ fn is_loopback_host(url: &Url) -> bool {
 mod tests {
     use super::*;
     use mockito::{Matcher, Server};
+
+    #[tokio::test]
+    async fn glab_client_sends_bearer_authentication() {
+        let mut server = Server::new_async().await;
+        let request = server
+            .mock("GET", "/api/v4/user")
+            .match_header("authorization", "Bearer test-oauth-token")
+            .match_header("private-token", Matcher::Missing)
+            .with_status(200)
+            .create_async()
+            .await;
+        let token = HeaderValue::from_static("Bearer test-oauth-token");
+        let client = GitLabClient::build(
+            server.url(),
+            HeaderMap::new(),
+            Some(Arc::new(tokio::sync::Mutex::new(token))),
+        )
+        .unwrap();
+
+        client.validate_token().await.unwrap();
+        request.assert_async().await;
+    }
 
     fn group_target(id: &str) -> RunnerTarget {
         RunnerTarget {
