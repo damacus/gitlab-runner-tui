@@ -96,6 +96,17 @@ impl GitLabClient {
         self.glab_auth.is_some()
     }
 
+    pub async fn for_settings_host(&self, host: &str) -> Result<Self> {
+        let host = normalize_host(host, cfg!(test))?;
+        if host == self.host {
+            return Ok(self.clone());
+        }
+        if self.uses_glab_auth() {
+            return Self::with_glab_auth(&host).await;
+        }
+        anyhow::bail!("Restart with the new GitLab host and its access token")
+    }
+
     fn build(
         host: String,
         headers: HeaderMap,

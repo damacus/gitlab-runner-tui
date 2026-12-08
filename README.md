@@ -88,56 +88,22 @@ The binary is written to `target/release/gitlab-runner-tui`.
 
 ## Connect to GitLab
 
-### 1. Create a token
-
-For GitLab 17.1 and later, start with a personal access token that has:
-
-```text
-read_api, manage_runner
-```
-
-Add `read_user` if GitLab rejects the initial user validation request. GitLab versions older than
-17.1 can use the broader `api` scope.
-
-Your GitLab role must also permit access to the runners you want to inspect. See
-[GitLab token permissions](docs/security/gitlab-token-scopes.md) for endpoint and fine-grained
-token details.
-
-### 2. Run the application
+Sign in once with the GitLab CLI (`glab`), then start the dashboard:
 
 ```sh
+glab auth login --web
 gitlab-runner-tui
 ```
 
-On first run, the setup asks for:
+If you already use glab on this machine, start with `gitlab-runner-tui`.
+glab stores and refreshes the login. The TUI uses the access token in memory.
 
-- the GitLab URL;
-- the personal access token;
-- a runner discovery mode; and
-- optional group or project targets.
+Set the default instance with `glab config set host gitlab.example.com --global`.
+The TUI defaults to GitLab.com when neither application has a host configured.
+Use `--host` or `GITLAB_HOST` for a specific instance, or set `gitlab_host` in
+the TUI configuration. These TUI settings take precedence over glab's default.
 
-The token prompt is masked. Outside Docker, the application stores the token in macOS Keychain,
-Windows Credential Manager, or Secret Service on Linux and other Unix desktops. The configuration
-file stores only non-secret settings.
-
-### Reuse a glab OAuth login
-
-The development build can use a login saved by the GitLab CLI. Install glab on
-the same machine and sign in to the same hostname before running the dashboard:
-
-```sh
-glab auth login --hostname gitlab.example.com --web
-gitlab-runner-tui --host https://gitlab.example.com --glab-auth
-```
-
-Use `--device` with glab when the machine has no local browser. Set
-`--glab-auth` on each invocation, including `auth status` when checking the
-login. The TUI keeps the access token in memory and obtains replacements from
-glab. The standard `GITLAB_TOKEN` workflow remains available for CI. On an
-admin account, confirm the dashboard actually uses `all` discovery. A GitLab
-403 can cause the runner query to fall back to `visible` discovery.
-
-### 3. Choose a discovery mode
+### Choose a discovery mode
 
 | Mode | Use it when | GitLab endpoint |
 | --- | --- | --- |
@@ -209,7 +175,7 @@ Add a command to skip the dashboard and return machine-readable output:
 | `empty` | Runners with no managers |
 | `rotating` | Runners with more than one manager |
 | `auth status` | Active GitLab host and credential source |
-| `auth logout` | Remove saved credentials and plaintext config tokens |
+| `auth logout` | Clear a legacy config token and show how to sign out of glab |
 
 Examples:
 
@@ -296,39 +262,31 @@ Only select files you trust. A selected file can change the GitLab host that rec
 
 ## Credentials
 
-Use these commands to inspect or remove saved credentials without showing the token:
+Check the authentication source with `gitlab-runner-tui auth status`. Use
+`glab auth logout` to sign out of the shared login. If upgrading from an older
+version, `gitlab-runner-tui auth logout` removes a legacy plaintext token from
+the config file. Old system keyring entries can be removed in the OS
+credential manager.
 
-```sh
-gitlab-runner-tui auth status
-gitlab-runner-tui auth logout
-```
-
-For a temporary override, set environment variables for the process:
-
-```sh
-GITLAB_HOST=https://gitlab.example.com \
-GITLAB_TOKEN=glpat-example \
-gitlab-runner-tui fetch --summary
-```
-
-`GITLAB_TOKEN` takes priority over the saved credential. It is not written to the operating system
-credential store or configuration file. The application does not accept tokens as command-line
-arguments because process listings and shell history can expose them.
+For automation, pass `GITLAB_TOKEN` and `GITLAB_HOST` as environment variables.
+The token takes precedence over glab by default. Use `--glab-auth` to select
+glab explicitly when an environment token is present. Tokens in a trusted
+file selected with `--config` remain supported for existing automation.
+See [GitLab token permissions](docs/security/gitlab-token-scopes.md).
 
 ## Docker with persistent configuration
 
-Run the dashboard with a named volume:
+Pass credentials through an environment file and use a named volume for settings:
 
 ```sh
 docker run --rm -it \
   --env XDG_CONFIG_HOME=/config \
+  --env-file /trusted/path/gitlab-runner-tui.env \
   --mount type=volume,source=gitlab-runner-tui-config,target=/config \
   ghcr.io/damacus/gitlab-runner-tui:latest
 ```
 
-The first run starts setup and writes
-`/config/gitlab-runner-tui/config.toml`. The official container has no system credential store, so
-the token is saved in that configuration volume. Protect access to the Docker daemon and volume.
+The volume stores dashboard settings. Use the environment file below to supply credentials.
 
 For automation, pass a protected environment file instead of putting the token in the command:
 
@@ -390,11 +348,6 @@ more limited account, or grant the required GitLab role and token permissions.
 - Check the selected discovery mode in settings.
 - In `targets` mode, confirm each group or project ID or path.
 - Confirm that the token owner can see the runners in GitLab.
-
-### The system credential store is unavailable
-
-Unlock the desktop credential store before starting the application. For a temporary session, set
-`GITLAB_TOKEN`. The native application does not fall back to saving a plaintext token.
 
 ### A self-signed GitLab certificate is rejected
 
