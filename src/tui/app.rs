@@ -1,10 +1,8 @@
 use super::refresh::{RefreshQuery, RefreshUpdate, RunnerRefresh};
-use crate::client::GitLabClient;
 use crate::conductor::{Conductor, EnrichmentProgress, QueryOutcome};
 use crate::config::{
     format_runner_targets, parse_runner_targets, AppConfig, RotationWaitConfig, RunnerDiscoveryMode,
 };
-use crate::credentials;
 use crate::metrics::LiveQueryMetrics;
 use crate::models::manager::RunnerManager;
 use crate::models::runner::{
@@ -193,7 +191,6 @@ pub enum PollDisplayState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsField {
     Host,
-    Token,
     DiscoveryMode,
     Targets,
     PollInterval,
@@ -203,9 +200,8 @@ pub enum SettingsField {
 }
 
 impl SettingsField {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 7] = [
         Self::Host,
-        Self::Token,
         Self::DiscoveryMode,
         Self::Targets,
         Self::PollInterval,
@@ -240,7 +236,6 @@ impl SettingsField {
 #[derive(Debug, Clone)]
 pub struct SettingsDraft {
     pub host: String,
-    pub token: String,
     pub discovery_mode: RunnerDiscoveryMode,
     pub runner_targets_input: String,
     pub poll_interval_input: String,
@@ -257,7 +252,6 @@ impl SettingsDraft {
                 .gitlab_host
                 .clone()
                 .unwrap_or_else(|| "https://gitlab.com".to_string()),
-            token: config.gitlab_token.clone().unwrap_or_default(),
             discovery_mode: config.discovery_mode,
             runner_targets_input: format_runner_targets(&config.runner_targets),
             poll_interval_input: config.poll_interval_secs.to_string(),
@@ -291,7 +285,7 @@ impl SettingsDraft {
             poll_timeout_secs,
             max_enrichment_requests: self.max_enrichment_requests,
             gitlab_host: Some(self.host.trim().to_string()),
-            gitlab_token: Some(self.token.trim().to_string()),
+            gitlab_token: None,
             discovery_mode: self.discovery_mode,
             runner_targets,
             rotation_wait: self.rotation_wait.clone(),
@@ -303,7 +297,6 @@ impl SettingsDraft {
     const fn selected_value_mut(&mut self) -> Option<&mut String> {
         match self.selected_field {
             SettingsField::Host => Some(&mut self.host),
-            SettingsField::Token => Some(&mut self.token),
             SettingsField::Targets => Some(&mut self.runner_targets_input),
             SettingsField::PollInterval => Some(&mut self.poll_interval_input),
             SettingsField::PollTimeout => Some(&mut self.poll_timeout_input),
@@ -1396,6 +1389,10 @@ impl App {
         }
     }
 
+    pub const fn uses_glab_auth(&self) -> bool {
+        self.conductor.client().uses_glab_auth()
+    }
+
     pub fn refresh_local_benchmarks(&mut self) {
         self.local_benchmarks = Some(benchmark_runner_processing(
             &self.raw_runners,
@@ -1427,12 +1424,7 @@ impl App {
                 .gitlab_host
                 .clone()
                 .context("GitLab host is required")?;
-            let token = new_config
-                .gitlab_token
-                .clone()
-                .context("GitLab token is required")?;
-
-            let client = GitLabClient::new(host.clone(), token.clone())?;
+            let client = self.conductor.client().for_settings_host(&host).await?;
             let conductor = Conductor::new_with_mode_and_enrichment_limit(
                 client,
                 new_config.discovery_mode,
@@ -1440,7 +1432,12 @@ impl App {
                 new_config.max_enrichment_requests,
             );
             conductor.validate_token().await?;
-            credentials::save_config(&new_config, &host, &token)?;
+            let mut persisted = new_config.clone();
+            let previous = AppConfig::load()?;
+            if previous.gitlab_host == persisted.gitlab_host {
+                persisted.gitlab_token = previous.gitlab_token;
+            }
+            persisted.save_to_canonical_path()?;
             Ok::<(AppConfig, Conductor), anyhow::Error>((new_config, conductor))
         }
         .await;

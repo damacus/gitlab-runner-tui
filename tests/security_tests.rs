@@ -138,3 +138,65 @@ fn dotenv_is_explicit_and_preserves_existing_environment_values() {
 
     std::fs::remove_dir_all(directory).unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn default_glab_login_uses_the_configured_host_and_allows_an_override() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = std::env::temp_dir().join(format!(
+        "gitlab-runner-tui-glab-{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&directory).unwrap();
+    let helper = directory.join("glab");
+    std::fs::write(
+        &helper,
+        r#"#!/bin/sh
+case "$*" in
+  'config get host --global') printf '%s\n' 'glab-default.example.test:8443' ;;
+  'auth git-credential get')
+    IFS= read -r protocol
+    IFS= read -r host
+    printf '%s\n%s\n' "$protocol" "$host" > helper-input
+    ;;
+  *) exit 1 ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let config = directory.join("config.toml");
+    std::fs::write(&config, "").unwrap();
+    let run_status = |host: Option<&str>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_gitlab-runner-tui"));
+        command
+            .current_dir(&directory)
+            .env("PATH", &directory)
+            .env_remove("GITLAB_TOKEN")
+            .env_remove("GITLAB_HOST")
+            .args(["auth", "status", "--config"])
+            .arg(&config);
+        if let Some(host) = host {
+            command.arg("--host").arg(host);
+        }
+        command.output().unwrap()
+    };
+    let read_host = || std::fs::read_to_string(directory.join("helper-input")).unwrap();
+
+    let default_status = run_status(None);
+    assert!(!default_status.status.success());
+    assert!(String::from_utf8_lossy(&default_status.stderr).contains("No usable glab credential"));
+    assert_eq!(
+        read_host(),
+        "protocol=https\nhost=glab-default.example.test:8443\n"
+    );
+    let override_status = run_status(Some("https://override.example.test"));
+    assert!(!override_status.status.success());
+    assert_eq!(read_host(), "protocol=https\nhost=override.example.test\n");
+
+    std::fs::remove_dir_all(directory).unwrap();
+}

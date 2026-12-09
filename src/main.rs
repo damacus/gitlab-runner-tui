@@ -105,15 +105,14 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use client::GitLabClient;
 use conductor::{Conductor, QueryOutcome, QueryProfile};
-use config::{
-    parse_runner_targets, AppConfig, RotationWaitConfig, RunnerDiscoveryMode, RunnerTarget,
-};
+#[cfg(test)]
+use config::{parse_runner_targets, RunnerDiscoveryMode, RunnerTarget};
+use config::{AppConfig, RotationWaitConfig};
 use jiff::{tz::TimeZone, Timestamp};
 use models::runner::{parse_stale_cutoff, ContactThreshold, RunnerFilters};
 use ratatui_core::terminal::Terminal;
-use reqwest::StatusCode;
 use rotation_wait::{RotationWaitOptions, RotationWaitState};
-use std::{env, io, io::Write, path::PathBuf};
+use std::{env, io::Write, path::PathBuf};
 use termina::{
     escape::csi::{Csi, DecPrivateMode, DecPrivateModeCode, Mode},
     EventStream, PlatformTerminal, Terminal as TerminaTerminal,
@@ -128,7 +127,7 @@ use tui::{
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Subcommand)]
 enum CliCommand {
-    /// Inspect or remove saved GitLab credentials
+    /// Check GitLab authentication or find sign-out instructions
     Auth {
         #[command(subcommand)]
         command: AuthCommand,
@@ -157,7 +156,7 @@ enum CliCommand {
 enum AuthCommand {
     /// Show the active GitLab host and token source
     Status,
-    /// Remove saved credentials and plaintext tokens
+    /// Remove a legacy config token and show how to sign out of glab
     Logout,
 }
 
@@ -169,6 +168,10 @@ struct Args {
 
     #[arg(long, env("GITLAB_HOST"), global = true)]
     host: Option<String>,
+
+    /// Use the saved glab login even if `GITLAB_TOKEN` is set
+    #[arg(long, global = true, conflicts_with = "demo")]
+    glab_auth: bool,
 
     /// Load configuration from this explicitly trusted file instead of the canonical user config
     #[arg(long, value_name = "PATH", global = true)]
@@ -199,6 +202,7 @@ impl std::fmt::Debug for Args {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Args")
             .field("host", &self.host)
+            .field("glab_auth", &self.glab_auth)
             .field("config", &self.config)
             .field("dotenv", &self.dotenv)
             .field("command", &self.command)
@@ -230,16 +234,13 @@ async fn run(args: Args) -> Result<()> {
         Some(path) => AppConfig::load_from_path(path)?,
         None => AppConfig::load()?,
     };
+    let env_token = gitlab_environment("GITLAB_TOKEN");
+    let token = configured_token(&args, &config, env_token.as_deref());
     if let Some(CliCommand::Auth { command }) = args.command {
-        run_auth_command(command, &args, &config)?;
-        return Ok(());
+        return run_auth_command(command, &args, &config, token).await;
     }
     validate_cli_args(&args)?;
     config.validate_enrichment_request_limit()?;
-    if !args.demo && args.config.is_none() && env::var_os("GITLAB_TOKEN").is_none() {
-        let host = resolve_gitlab_host(&args, &config, gitlab_environment("GITLAB_HOST"));
-        credentials::migrate_legacy_config_token(&config, &host)?;
-    }
 
     // Setup logging
     let file_appender = tracing_appender::rolling::daily("logs", "gitlab-runner-tui.log");
@@ -254,35 +255,28 @@ async fn run(args: Args) -> Result<()> {
         config.validate_runtime_settings()?;
     }
 
-    let conductor = if args.demo {
-        let client = GitLabClient::new(DEMO_HOST.to_string(), "demo-token".to_string())?;
-        let mut c = Conductor::new_with_mode_and_enrichment_limit(
-            client,
-            config.discovery_mode,
-            config.runner_targets.clone(),
-            config.max_enrichment_requests,
-        );
-        c.demo_mode = true;
-        c
+    let client = if args.demo {
+        GitLabClient::new(DEMO_HOST.to_string(), "demo-token".to_string())?
     } else {
-        let (host, token, resolved_config) = resolve_runtime_settings(&args, config.clone())?;
-        config = resolved_config;
-        if is_command_mode {
-            let client = GitLabClient::new(host, token)?;
-            Conductor::new_with_mode_and_enrichment_limit(
-                client,
-                config.discovery_mode,
-                config.runner_targets.clone(),
-                config.max_enrichment_requests,
-            )
-        } else {
-            let (conductor, resolved_config) =
-                bootstrap_interactive_conductor(host, token, config.clone()).await?;
-            config = resolved_config;
-            conductor
+        let host = effective_host(&args, &config, token.is_none()).await?;
+        let client = match token {
+            Some((token, _)) => GitLabClient::new(host.clone(), token.to_string())?,
+            None => GitLabClient::with_glab_auth(&host).await?,
+        };
+        if !is_command_mode {
+            client.validate_token().await?;
         }
+        config.gitlab_host = Some(host);
+        client
     };
-
+    config.gitlab_token = None;
+    let mut conductor = Conductor::new_with_mode_and_enrichment_limit(
+        client,
+        config.discovery_mode,
+        config.runner_targets.clone(),
+        config.max_enrichment_requests,
+    );
+    conductor.demo_mode = args.demo;
     if let Some(command) = args.command {
         if matches!(command, CliCommand::Rotating { wait: true }) {
             let completed = run_rotation_wait(
@@ -324,65 +318,80 @@ async fn run(args: Args) -> Result<()> {
     run_tui(app).await
 }
 
-fn run_auth_command(command: AuthCommand, args: &Args, config: &AppConfig) -> Result<()> {
-    let host = resolve_gitlab_host(args, config, gitlab_environment("GITLAB_HOST"));
-    let config_path = args
-        .config
-        .clone()
-        .map_or_else(AppConfig::canonical_path, Ok)?;
+type ConfiguredToken<'a> = (&'a str, &'static str);
 
+fn configured_token<'a>(
+    args: &Args,
+    config: &'a AppConfig,
+    env_token: Option<&'a str>,
+) -> Option<ConfiguredToken<'a>> {
+    if args.glab_auth {
+        return None;
+    }
+    env_token
+        .map(|token| (token, "GITLAB_TOKEN environment variable"))
+        .or_else(|| {
+            args.config.as_ref()?;
+            config
+                .gitlab_token
+                .as_deref()
+                .map(|token| (token, "explicit config file"))
+        })
+}
+
+async fn effective_host(args: &Args, config: &AppConfig, use_glab: bool) -> Result<String> {
+    if let Some(host) = args
+        .host
+        .clone()
+        .or_else(|| gitlab_environment("GITLAB_HOST"))
+        .or_else(|| config.gitlab_host.clone())
+    {
+        return Ok(host);
+    }
+    if use_glab {
+        return credentials::glab_default_host().await;
+    }
+    Ok("https://gitlab.com".to_string())
+}
+
+async fn run_auth_command(
+    command: AuthCommand,
+    args: &Args,
+    config: &AppConfig,
+    token: Option<ConfiguredToken<'_>>,
+) -> Result<()> {
     match command {
         AuthCommand::Status => {
-            let source = credentials::credential_source(
-                config,
-                &host,
-                gitlab_environment("GITLAB_TOKEN").as_deref(),
-            )?;
+            let host = effective_host(args, config, token.is_none()).await?;
+            let source = if let Some((_, source)) = token {
+                source
+            } else {
+                GitLabClient::with_glab_auth(&host)
+                    .await?
+                    .validate_token()
+                    .await?;
+                "saved glab login"
+            };
             println!("GitLab host: {host}");
-            match source {
-                credentials::CredentialSource::Environment => {
-                    println!("Token source: GITLAB_TOKEN environment variable");
-                    eprintln!(
-                        "Warning: GITLAB_TOKEN overrides saved credentials and can be inherited by child processes."
-                    );
-                    eprintln!("Unset GITLAB_TOKEN to use the system credential store.");
-                }
-                credentials::CredentialSource::ConfigFile => {
-                    println!("Token source: {}", config_path.display());
-                    eprintln!("Warning: The GitLab token is stored in plaintext in config.toml.");
-                    eprintln!(
-                        "Migrate it: run `gitlab-runner-tui auth logout`, then run `gitlab-runner-tui` and complete setup."
-                    );
-                }
-                credentials::CredentialSource::SystemKeychain => {
-                    println!("Token source: operating system credential store");
-                }
-                credentials::CredentialSource::Missing => {
-                    println!("Token source: not found");
-                    println!("Next: run `gitlab-runner-tui` and complete setup.");
-                }
-            }
+            println!("Token source: {source}");
         }
         AuthCommand::Logout => {
-            let result = credentials::logout(config, &host, &config_path)?;
-            if result.keychain_removed {
-                println!("Removed the GitLab token from the operating system credential store.");
-            } else {
-                println!("No GitLab token was present in the operating system credential store.");
+            if config.gitlab_token.is_some() {
+                let path = args
+                    .config
+                    .clone()
+                    .map_or_else(AppConfig::canonical_path, Ok)?;
+                let mut cleaned = config.clone();
+                cleaned.gitlab_token = None;
+                cleaned.save_to_path(&path)?;
+                println!("Removed the legacy token from {}.", path.display());
             }
-            if result.config_rewritten {
-                println!("Rewrote {} without gitlab_token.", config_path.display());
-            } else {
-                println!("No config.toml file was present.");
-            }
+            println!("Use glab auth logout to sign out of the shared GitLab login.");
             if env::var_os("GITLAB_TOKEN").is_some() {
-                eprintln!(
-                    "Warning: GITLAB_TOKEN is still active for this process and was not removed."
-                );
+                println!("Unset GITLAB_TOKEN to stop using the environment token.");
             }
         }
     }
-
     Ok(())
 }
 
@@ -541,137 +550,6 @@ where
     }
 }
 
-fn resolve_runtime_settings(args: &Args, config: AppConfig) -> Result<(String, String, AppConfig)> {
-    resolve_runtime_settings_with_token_loader(
-        args,
-        config,
-        gitlab_environment("GITLAB_HOST"),
-        gitlab_environment("GITLAB_TOKEN"),
-        credentials::load_token,
-    )
-}
-
-async fn bootstrap_interactive_conductor(
-    host: String,
-    token: String,
-    config: AppConfig,
-) -> Result<(Conductor, AppConfig)> {
-    bootstrap_interactive_conductor_with_setup(host, token, config, |host, config| {
-        run_first_time_setup(&host, config)
-    })
-    .await
-}
-
-async fn bootstrap_interactive_conductor_with_setup<F>(
-    mut host: String,
-    mut token: String,
-    mut config: AppConfig,
-    mut setup: F,
-) -> Result<(Conductor, AppConfig)>
-where
-    F: FnMut(String, &mut AppConfig) -> Result<(String, String, AppConfig)>,
-{
-    loop {
-        config.gitlab_host = Some(host.clone());
-        config.gitlab_token = Some(token.clone());
-        let client = GitLabClient::new(host.clone(), token.clone())?;
-        let conductor = Conductor::new_with_mode_and_enrichment_limit(
-            client,
-            config.discovery_mode,
-            config.runner_targets.clone(),
-            config.max_enrichment_requests,
-        );
-
-        match validate_interactive_credentials(&conductor).await {
-            Ok(()) => return Ok((conductor, config)),
-            Err(error) if is_auth_error(&error) => {
-                println!("GitLab authentication failed during startup.");
-                println!(
-                    "Your configured token may be missing, expired, or not accepted by the GitLab user API."
-                );
-                println!();
-
-                let (updated_host, updated_token, updated_config) =
-                    setup(host.clone(), &mut config)?;
-                host = updated_host;
-                token = updated_token;
-                config = updated_config;
-            }
-            Err(error) => return Err(error),
-        }
-    }
-}
-
-async fn validate_interactive_credentials(conductor: &Conductor) -> Result<()> {
-    conductor.validate_token().await?;
-    Ok(())
-}
-
-fn is_auth_error(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| {
-        cause
-            .downcast_ref::<reqwest::Error>()
-            .and_then(reqwest::Error::status)
-            .is_some_and(|status| {
-                status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN
-            })
-    })
-}
-
-#[cfg(test)]
-fn resolve_runtime_settings_with_env(
-    args: &Args,
-    config: AppConfig,
-    env_host: Option<String>,
-    env_token: Option<String>,
-) -> Result<(String, String, AppConfig)> {
-    resolve_runtime_settings_with_token_loader(args, config, env_host, env_token, |_| Ok(None))
-}
-
-fn resolve_runtime_settings_with_token_loader<F>(
-    args: &Args,
-    mut config: AppConfig,
-    env_host: Option<String>,
-    env_token: Option<String>,
-    load_keychain_token: F,
-) -> Result<(String, String, AppConfig)>
-where
-    F: FnOnce(&str) -> Result<Option<String>>,
-{
-    let host = resolve_gitlab_host(args, &config, env_host);
-    config.gitlab_host = Some(host.clone());
-
-    let token = match env_token.or_else(|| config.gitlab_token.clone()) {
-        Some(token) => Some(token),
-        None => load_keychain_token(&host)?,
-    };
-
-    if args.command.is_some() {
-        config.validate_runtime_settings()?;
-        let token = token.context(
-            "GitLab token not found in GITLAB_TOKEN, trusted config.toml, or the system keychain",
-        )?;
-        config.gitlab_token = Some(token.clone());
-        return Ok((host, token, config));
-    }
-
-    match token {
-        Some(token) => {
-            config.gitlab_token = Some(token.clone());
-            Ok((host, token, config))
-        }
-        None => run_first_time_setup(&host, &mut config),
-    }
-}
-
-fn resolve_gitlab_host(args: &Args, config: &AppConfig, env_host: Option<String>) -> String {
-    args.host
-        .clone()
-        .or(env_host)
-        .or_else(|| config.gitlab_host.clone())
-        .unwrap_or_else(|| "https://gitlab.com".to_string())
-}
-
 fn load_explicit_dotenv(path: Option<&std::path::Path>) -> Result<()> {
     if let Some(path) = path {
         // SAFETY: main calls this before it creates the Tokio runtime or any worker threads.
@@ -681,116 +559,6 @@ fn load_explicit_dotenv(path: Option<&std::path::Path>) -> Result<()> {
             .with_context(|| format!("Failed to load dotenv file {}", path.display()))?;
     }
     Ok(())
-}
-
-fn run_first_time_setup(host: &str, config: &mut AppConfig) -> Result<(String, String, AppConfig)> {
-    println!("GitLab configuration is incomplete. Starting setup.");
-    println!("This will write a config file to the canonical gitlab-runner-tui config path.");
-    println!();
-
-    let host = prompt_with_default("GitLab host", host)?;
-    let token = prompt_required("GitLab personal access token")?;
-    let discovery_mode = prompt_discovery_mode(config.discovery_mode)?;
-    let runner_targets =
-        prompt_runner_targets(discovery_mode == RunnerDiscoveryMode::ConfiguredTargets)?;
-
-    config.gitlab_host = Some(host.clone());
-    config.gitlab_token = Some(token.clone());
-    config.discovery_mode = discovery_mode;
-    config.runner_targets = runner_targets;
-    config.validate_runtime_settings()?;
-
-    let saved_path = credentials::save_config(config, &host, &token)?;
-
-    println!();
-    println!("Saved configuration to {}", saved_path.display());
-    println!("Launching the TUI...");
-    println!();
-
-    Ok((host, token, config.clone()))
-}
-
-fn prompt_with_default(prompt: &str, default: &str) -> Result<String> {
-    print!("{prompt} [{default}]: ");
-    io::stdout().flush()?;
-
-    let mut input = String::new();
-    io::stdin().read_line(&mut input)?;
-
-    let trimmed = input.trim();
-    if trimmed.is_empty() {
-        Ok(default.to_string())
-    } else {
-        Ok(trimmed.to_string())
-    }
-}
-
-fn prompt_required(prompt: &str) -> Result<String> {
-    loop {
-        print!("{prompt}: ");
-        io::stdout().flush()?;
-
-        let input = rpassword::read_password()?;
-        let trimmed = input.trim();
-        if !trimmed.is_empty() {
-            return Ok(trimmed.to_string());
-        }
-
-        println!("A value is required.");
-    }
-}
-
-fn prompt_discovery_mode(default: RunnerDiscoveryMode) -> Result<RunnerDiscoveryMode> {
-    loop {
-        let default_label = match default {
-            RunnerDiscoveryMode::AllRunners => "all",
-            RunnerDiscoveryMode::ConfiguredTargets => "targets",
-            RunnerDiscoveryMode::VisibleRunners => "visible",
-        };
-
-        print!("Discovery mode [all/targets/visible] [{default_label}]: ");
-        io::stdout().flush()?;
-
-        let mut input = String::new();
-        io::stdin().read_line(&mut input)?;
-
-        match input.trim() {
-            "" => return Ok(default),
-            "all" | "/runners/all" => return Ok(RunnerDiscoveryMode::AllRunners),
-            "targets" | "target" | "configured" => {
-                return Ok(RunnerDiscoveryMode::ConfiguredTargets)
-            }
-            "visible" | "runners" | "/runners" => return Ok(RunnerDiscoveryMode::VisibleRunners),
-            _ => println!("Choose 'all', 'targets', or 'visible'."),
-        }
-    }
-}
-
-fn prompt_runner_targets(required: bool) -> Result<Vec<RunnerTarget>> {
-    loop {
-        let prompt = if required {
-            "Runner targets (comma-separated, e.g. group:my-org/platform,project:my-org/app): "
-        } else {
-            "Runner targets (optional, comma-separated, e.g. group:my-org/platform,project:my-org/app): "
-        };
-        print!("{prompt}");
-        io::stdout().flush()?;
-
-        let mut input = String::new();
-        io::stdin().read_line(&mut input)?;
-
-        if !required && input.trim().is_empty() {
-            return Ok(Vec::new());
-        }
-
-        match parse_runner_targets(&input) {
-            Ok(targets) if required && targets.is_empty() => {
-                println!("At least one target is required in targets mode.");
-            }
-            Ok(targets) => return Ok(targets),
-            Err(error) => println!("{error}"),
-        }
-    }
 }
 
 fn validate_cli_args(args: &Args) -> Result<()> {
@@ -1631,299 +1399,26 @@ mod tests {
     }
 
     #[test]
-    fn resolves_runtime_settings_from_config_for_interactive_mode() {
-        let args = Args {
-            command: None,
-            host: None,
-            config: None,
-            dotenv: None,
-            tags: None,
-            version_filter: None,
-            stale_cutoff: None,
-            demo: false,
-        };
+    fn selects_glab_by_default_and_keeps_explicit_automation_credentials() {
         let config = AppConfig {
-            gitlab_host: Some("https://gitlab.example.com".to_string()),
-            gitlab_token: Some("glpat-config-token".to_string()),
-            runner_targets: vec![RunnerTarget {
-                kind: RunnerTargetKind::Group,
-                id: "my-org/platform".to_string(),
-                label: None,
-            }],
+            gitlab_token: Some("legacy-token".to_string()),
             ..AppConfig::default()
         };
-
-        let (host, token, resolved_config) =
-            resolve_runtime_settings_with_env(&args, config.clone(), None, None).unwrap();
-
-        assert_eq!(host, "https://gitlab.example.com");
-        assert_eq!(token, "glpat-config-token");
-        assert_eq!(resolved_config, config);
-    }
-
-    #[test]
-    fn resolves_runtime_settings_from_keychain_when_other_sources_are_empty() {
-        let args = Args {
-            command: Some(CliCommand::Fetch { summary: false }),
-            host: Some("https://gitlab.example.com".to_string()),
-            config: None,
-            dotenv: None,
-            tags: None,
-            version_filter: None,
-            stale_cutoff: None,
-            demo: false,
-        };
-
-        let (host, token, config) = resolve_runtime_settings_with_token_loader(
-            &args,
-            AppConfig::default(),
-            None,
-            None,
-            |requested_host| {
-                assert_eq!(requested_host, "https://gitlab.example.com");
-                Ok(Some("glpat-keychain-token".to_string()))
-            },
-        )
-        .unwrap();
-
-        assert_eq!(host, "https://gitlab.example.com");
-        assert_eq!(token, "glpat-keychain-token");
-        assert_eq!(config.gitlab_token.as_deref(), Some("glpat-keychain-token"));
-    }
-
-    #[test]
-    fn resolves_effective_host_in_runtime_precedence_order() {
-        let args = Args {
-            command: None,
-            host: Some("https://cli.example.com".to_string()),
-            config: None,
-            dotenv: None,
-            tags: None,
-            version_filter: None,
-            stale_cutoff: None,
-            demo: false,
-        };
-        let config = AppConfig {
-            gitlab_host: Some("https://config.example.com".to_string()),
-            ..AppConfig::default()
-        };
-
+        let args = Args::try_parse_from(["gitlab-runner-tui"]).unwrap();
+        assert_eq!(configured_token(&args, &config, None), None);
         assert_eq!(
-            resolve_gitlab_host(
-                &args,
-                &config,
-                Some("https://environment.example.com".to_string())
-            ),
-            "https://cli.example.com"
+            configured_token(&args, &config, Some("ci-token")),
+            Some(("ci-token", "GITLAB_TOKEN environment variable"))
         );
 
-        let args = Args { host: None, ..args };
+        let args = Args::try_parse_from(["gitlab-runner-tui", "--config", "trusted.toml"]).unwrap();
         assert_eq!(
-            resolve_gitlab_host(
-                &args,
-                &config,
-                Some("https://environment.example.com".to_string())
-            ),
-            "https://environment.example.com"
+            configured_token(&args, &config, None),
+            Some(("legacy-token", "explicit config file"))
         );
-        assert_eq!(
-            resolve_gitlab_host(&args, &config, None),
-            "https://config.example.com"
-        );
-        assert_eq!(
-            resolve_gitlab_host(&args, &AppConfig::default(), None),
-            "https://gitlab.com"
-        );
-    }
 
-    #[test]
-    fn environment_token_does_not_access_the_keychain() {
-        let args = Args {
-            command: Some(CliCommand::Fetch { summary: false }),
-            host: None,
-            config: None,
-            dotenv: None,
-            tags: None,
-            version_filter: None,
-            stale_cutoff: None,
-            demo: false,
-        };
-
-        let (_, token, _) = resolve_runtime_settings_with_token_loader(
-            &args,
-            AppConfig::default(),
-            None,
-            Some("glpat-environment-token".to_string()),
-            |_| panic!("keychain must not be accessed when GITLAB_TOKEN is set"),
-        )
-        .unwrap();
-
-        assert_eq!(token, "glpat-environment-token");
-    }
-
-    #[test]
-    fn command_mode_requires_token_when_not_configured() {
-        let args = Args {
-            command: Some(CliCommand::Fetch { summary: false }),
-            host: None,
-            config: None,
-            dotenv: None,
-            tags: None,
-            version_filter: None,
-            stale_cutoff: None,
-            demo: false,
-        };
-
-        let error = resolve_runtime_settings_with_env(&args, AppConfig::default(), None, None)
-            .unwrap_err()
-            .to_string();
-
-        assert!(error.contains("GitLab token not found"));
-    }
-
-    #[test]
-    fn command_mode_allows_missing_runner_targets() {
-        let args = Args {
-            command: Some(CliCommand::Fetch { summary: false }),
-            host: None,
-            config: None,
-            dotenv: None,
-            tags: None,
-            version_filter: None,
-            stale_cutoff: None,
-            demo: false,
-        };
-
-        let (host, token, config) = resolve_runtime_settings_with_env(
-            &args,
-            AppConfig::default(),
-            None,
-            Some("glpat-test".to_string()),
-        )
-        .unwrap();
-
-        assert_eq!(host, "https://gitlab.com");
-        assert_eq!(token, "glpat-test");
-        assert_eq!(config.gitlab_host.as_deref(), Some(host.as_str()));
-        assert!(config.runner_targets.is_empty());
-    }
-
-    #[test]
-    fn command_mode_rejects_invalid_rotation_wait_config() {
-        let args = Args {
-            command: Some(CliCommand::Rotating { wait: true }),
-            host: None,
-            config: None,
-            dotenv: None,
-            tags: Some("prod".to_string()),
-            version_filter: None,
-            stale_cutoff: None,
-            demo: false,
-        };
-        let config = AppConfig {
-            rotation_wait: crate::config::RotationWaitConfig {
-                active_contacted_within_secs: 0,
-                ..crate::config::RotationWaitConfig::default()
-            },
-            ..AppConfig::default()
-        };
-
-        let error =
-            resolve_runtime_settings_with_env(&args, config, None, Some("glpat-test".to_string()))
-                .unwrap_err()
-                .to_string();
-
-        assert!(error.contains("active contact threshold"));
-    }
-
-    #[tokio::test]
-    async fn detects_unauthorized_reqwest_errors() {
-        let mut server = Server::new_async().await;
-        let mock = server
-            .mock("GET", "/api/v4/user")
-            .match_header("PRIVATE-TOKEN", "bad-token")
-            .with_status(401)
-            .with_body(r#"{"message":"401 Unauthorized"}"#)
-            .create_async()
-            .await;
-
-        let client = GitLabClient::new(server.url(), "bad-token".to_string()).unwrap();
-        let conductor = Conductor::new_with_mode(
-            client,
-            RunnerDiscoveryMode::ConfiguredTargets,
-            vec![RunnerTarget {
-                kind: RunnerTargetKind::Group,
-                id: "123".to_string(),
-                label: None,
-            }],
-        );
-        let error = validate_interactive_credentials(&conductor)
-            .await
-            .unwrap_err();
-
-        mock.assert_async().await;
-        assert!(is_auth_error(&error));
-    }
-
-    #[test]
-    fn does_not_treat_generic_errors_as_auth_errors() {
-        let error = anyhow::anyhow!("network exploded");
-        assert!(!is_auth_error(&error));
-    }
-
-    #[tokio::test]
-    async fn reauthentication_returns_the_effective_configuration_with_its_conductor() {
-        let mut old_server = Server::new_async().await;
-        let mut new_server = Server::new_async().await;
-        let rejected = old_server
-            .mock("GET", "/api/v4/user")
-            .match_header("PRIVATE-TOKEN", "expired-token")
-            .with_status(401)
-            .create_async()
-            .await;
-        let accepted = new_server
-            .mock("GET", "/api/v4/user")
-            .match_header("PRIVATE-TOKEN", "replacement-token")
-            .with_status(200)
-            .create_async()
-            .await;
-        let replacement = AppConfig {
-            gitlab_host: Some(new_server.url()),
-            gitlab_token: Some("replacement-token".into()),
-            discovery_mode: RunnerDiscoveryMode::ConfiguredTargets,
-            runner_targets: vec![crate::config::RunnerTarget {
-                kind: crate::config::RunnerTargetKind::Group,
-                id: "new-group".into(),
-                label: None,
-            }],
-            max_enrichment_requests: 12,
-            ..AppConfig::default()
-        };
-        let (conductor, config) = bootstrap_interactive_conductor_with_setup(
-            old_server.url(),
-            "expired-token".into(),
-            AppConfig::default(),
-            |host, config| {
-                assert_eq!(host, old_server.url());
-                assert_eq!(config.gitlab_token.as_deref(), Some("expired-token"));
-                Ok((
-                    new_server.url(),
-                    "replacement-token".into(),
-                    replacement.clone(),
-                ))
-            },
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(config, replacement);
-        assert_eq!(conductor.discovery_mode(), config.discovery_mode);
-        let app = App::new(conductor, config);
-        assert_eq!(app.settings_draft.host, new_server.url());
-        assert_eq!(app.settings_draft.token, "replacement-token");
-        assert_eq!(app.settings_draft.runner_targets_input, "group:new-group");
-        rejected.assert_async().await;
-        accepted.assert_async().await;
+        let args = Args::try_parse_from(["gitlab-runner-tui", "--glab-auth"]).unwrap();
+        assert_eq!(configured_token(&args, &config, Some("ci-token")), None);
     }
 
     #[derive(Clone)]
