@@ -58,6 +58,21 @@
         "docker/build-push-action"
       ],
       "semanticCommitType": "fix"
+    },
+    {
+      "description": "Require passing checks and an aged upstream release before squash-merging",
+      "matchPackageNames": [
+        "*"
+      ],
+      "automergeType": "pr",
+      "automergeStrategy": "squash",
+      "platformAutomerge": false,
+      "ignoreTests": false,
+      "internalChecksAsSuccess": false,
+      "internalChecksFilter": "none",
+      "prCreation": "immediate",
+      "minimumReleaseAge": "7 days",
+      "minimumReleaseAgeBehaviour": "timestamp-required"
     }
   ]
 }
