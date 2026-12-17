@@ -1,3 +1,5 @@
+mod graphql;
+
 use crate::config::{RunnerTarget, RunnerTargetKind};
 use crate::models::manager::RunnerManager;
 use crate::models::runner::{Runner, RunnerFilters};
