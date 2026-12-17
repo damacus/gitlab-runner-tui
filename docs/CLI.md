@@ -179,12 +179,10 @@ export GITLAB_TOKEN="your-token"
 gitlab-runner-tui fetch
 ```
 
-The token is not accepted as a command-line argument because process arguments and shell history
-can expose secrets. Interactive setup reads the token without echoing it. Outside Docker, setup and
-the settings screen store the token in macOS Keychain, Windows Credential Manager, or Secret
-Service on Linux and other Unix desktops. The canonical config stores only non-secret settings.
-The official Docker image stores the token in its mounted config volume because a system credential
-store is not available inside the image.
+glab is the default authentication source when no automation token is provided.
+The TUI keeps the active credential in memory and uses glab for refresh.
+The official Docker image uses `GITLAB_TOKEN` supplied through the environment
+or an explicitly selected dotenv file.
 
 The canonical user config is loaded by default; current-directory `.env` and `config.toml` files
 are ignored. Use `--dotenv /trusted/path/runtime.env` or `--config

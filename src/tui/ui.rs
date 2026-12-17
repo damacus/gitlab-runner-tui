@@ -1210,11 +1210,10 @@ fn render_connection_section(app: &App, frame: &mut Frame, area: Rect) {
         RunnerDiscoveryMode::VisibleRunners => "Visible runners (/runners)",
         RunnerDiscoveryMode::ConfiguredTargets => "Targets",
     };
-    let is_token_selected = app.settings_draft.selected_field == SettingsField::Token;
-    let token_display = if app.settings_draft.token.is_empty() {
-        "-".to_string()
+    let authentication = if app.uses_glab_auth() {
+        "Saved glab login"
     } else {
-        "•".repeat(app.settings_draft.token.chars().count().min(24))
+        "Provided access token"
     };
 
     let lines = vec![
@@ -1223,7 +1222,7 @@ fn render_connection_section(app: &App, frame: &mut Frame, area: Rect) {
             "Host",
             &app.settings_draft.host,
         ),
-        field_line(is_token_selected, "Token", &token_display),
+        field_line(false, "Authentication", authentication),
         field_line(
             app.settings_draft.selected_field == SettingsField::DiscoveryMode,
             "Discovery",
@@ -1958,34 +1957,12 @@ READY 1 runners for Health · Runner 326812 [online] p poll · r refresh · f fi
     }
 
     #[test]
-    fn settings_never_render_token_plaintext_when_focused_or_unfocused() {
-        const SENTINEL: &str = "sentinel-token-must-never-render";
+    fn settings_show_authentication_without_a_token_input() {
         let mut app = test_app();
         app.mode = AppMode::Settings;
-        app.settings_draft.token = SENTINEL.to_string();
-
-        app.settings_draft.selected_field = SettingsField::Token;
-        let focused = render_to_string(&mut app, 120, 40);
-        assert!(!focused.contains(SENTINEL));
-        assert!(focused.contains("••••••••••••••••••••••••"));
-
-        app.settings_draft.selected_field = SettingsField::Host;
-        let unfocused = render_to_string(&mut app, 120, 40);
-        assert!(!unfocused.contains(SENTINEL));
-        assert!(unfocused.contains("••••••••••••••••••••••••"));
-    }
-
-    #[test]
-    fn settings_render_empty_token_without_exposing_data() {
-        let mut app = test_app();
-        app.mode = AppMode::Settings;
-        app.settings_draft.selected_field = SettingsField::Token;
-        app.settings_draft.token.clear();
-
         let rendered = render_to_string(&mut app, 120, 40);
-
-        assert!(rendered.contains("Token"));
-        assert!(!rendered.contains("glpat-"));
+        assert!(rendered.contains("Authentication"));
+        assert!(rendered.contains("Provided access token"));
     }
 
     #[test]
