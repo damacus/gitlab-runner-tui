@@ -60,19 +60,22 @@
       "semanticCommitType": "fix"
     },
     {
-      "description": "Require passing checks and an aged upstream release before squash-merging",
+      "extends": [
+        "github>damacus/renovate-config:checkedAutomerge"
+      ],
       "matchPackageNames": [
         "*"
       ],
-      "automergeType": "pr",
-      "automergeStrategy": "squash",
-      "platformAutomerge": false,
-      "ignoreTests": false,
-      "internalChecksAsSuccess": false,
-      "internalChecksFilter": "none",
-      "prCreation": "immediate",
-      "minimumReleaseAge": "7 days",
-      "minimumReleaseAgeBehaviour": "timestamp-required"
+      "minimumReleaseAge": "7 days"
+    },
+    {
+      "extends": [
+        "github>damacus/renovate-config:manualDigestUpdates"
+      ],
+      "matchUpdateTypes": [
+        "digest",
+        "pinDigest"
+      ]
     }
   ]
 }
