@@ -2,10 +2,11 @@ use crate::client::GitLabClient;
 #[cfg(test)]
 use crate::config::DEFAULT_MAX_ENRICHMENT_REQUESTS;
 use crate::config::{
-    RunnerDiscoveryMode, RunnerTarget, RunnerTargetKind, MAX_MAX_ENRICHMENT_REQUESTS,
+    AppConfig, RunnerDiscoveryMode, RunnerTarget, RunnerTargetKind, MAX_MAX_ENRICHMENT_REQUESTS,
     MIN_MAX_ENRICHMENT_REQUESTS,
 };
 use crate::metrics::{EnrichmentReuseCounts, LiveQueryMetrics, QueryRequestCounts};
+use crate::models::manager::RunnerManager;
 use crate::models::runner::{
     apply_runner_filters, parse_manager_contacted_at, runner_matches_filters, ContactThreshold,
     Runner, RunnerFilters,
@@ -120,6 +121,7 @@ pub struct Conductor {
     discovery_mode: RunnerDiscoveryMode,
     runner_targets: Vec<RunnerTarget>,
     max_enrichment_requests: usize,
+    graphql_managers: bool,
     pub demo_mode: bool,
 }
 
@@ -159,6 +161,7 @@ pub struct CachedQueryOutcome {
 }
 
 struct RunnerEnrichmentResult {
+    manager_requests: usize,
     runner: Runner,
     succeeded: EnrichmentProfile,
     detail_error: Option<anyhow::Error>,
@@ -210,6 +213,17 @@ fn is_forbidden(error: &anyhow::Error) -> bool {
 }
 
 impl Conductor {
+    pub fn from_config(client: GitLabClient, config: &AppConfig) -> Self {
+        let mut conductor = Self::new_with_mode_and_enrichment_limit(
+            client,
+            config.discovery_mode,
+            config.runner_targets.clone(),
+            config.max_enrichment_requests,
+        );
+        conductor.graphql_managers = config.graphql_managers;
+        conductor
+    }
+
     #[cfg(test)]
     pub fn new_with_mode(
         client: GitLabClient,
@@ -240,6 +254,7 @@ impl Conductor {
             discovery_mode,
             runner_targets,
             max_enrichment_requests,
+            graphql_managers: false,
             demo_mode: false,
         }
     }
@@ -483,31 +498,22 @@ impl Conductor {
                 }
             }
 
-            let enrichment_permits = Arc::new(Semaphore::new(self.max_enrichment_requests));
-            let enrichments = stream::iter(pending.into_iter().map(|pending| {
-                let client = self.client.clone();
-                let enrichment_permits = Arc::clone(&enrichment_permits);
-                async move {
-                    let result = Self::enrich_runner(
-                        client,
-                        enrichment_permits,
-                        pending.base,
-                        pending.missing,
-                    )
-                    .await;
+            let work = pending.into_iter().map(|pending| {
+                (
                     (
                         pending.index,
                         pending.summary,
                         pending.available,
                         pending.missing,
-                        result,
-                    )
-                }
-            }))
-            .buffer_unordered(self.max_enrichment_requests);
+                    ),
+                    pending.base,
+                    pending.missing,
+                )
+            });
+            let enrichments = self.enrichment_stream(work);
             tokio::pin!(enrichments);
 
-            while let Some((index, summary, available, missing, mut result)) =
+            while let Some(((index, summary, available, missing), mut result)) =
                 enrichments.next().await
             {
                 result.require(missing)?;
@@ -517,9 +523,7 @@ impl Conductor {
                 if missing.detail {
                     request_counts.detail_requests += 1;
                 }
-                if missing.managers {
-                    request_counts.manager_requests += 1;
-                }
+                request_counts.manager_requests += result.manager_requests;
                 let available = available.union(result.succeeded);
                 if !available.is_empty() {
                     next_cache.entries.insert(
@@ -727,24 +731,67 @@ impl Conductor {
         if profile.detail {
             request_counts.detail_requests += runners.len();
         }
-        if profile.managers {
-            request_counts.manager_requests += runners.len();
+        let work = runners.into_iter().map(move |runner| ((), runner, profile));
+        let enrichments = self.enrichment_stream(work);
+        tokio::pin!(enrichments);
+        let mut enriched = Vec::new();
+        while let Some(((), mut result)) = enrichments.next().await {
+            result.require(required)?;
+            request_counts.manager_requests += result.manager_requests;
+            enriched.push(result.runner);
         }
+        Ok(enriched)
+    }
 
-        let enrichment_permits = Arc::new(Semaphore::new(self.max_enrichment_requests));
-        stream::iter(runners.into_iter().map(|runner| {
-            let client = self.client.clone();
-            let enrichment_permits = Arc::clone(&enrichment_permits);
-            async move {
-                let mut result =
-                    Self::enrich_runner(client, enrichment_permits, runner, profile).await;
-                result.require(required)?;
-                Ok(result.runner)
-            }
-        }))
-        .buffer_unordered(self.max_enrichment_requests)
-        .try_collect()
-        .await
+    fn enrichment_stream<'a, T: 'a>(
+        &'a self,
+        work: impl Iterator<Item = (T, Runner, EnrichmentProfile)> + 'a,
+    ) -> impl futures::Stream<Item = (T, RunnerEnrichmentResult)> + 'a {
+        let permits = Arc::new(Semaphore::new(self.max_enrichment_requests));
+        let batch_size = if self.graphql_managers { 8 } else { 1 };
+        stream::iter(work)
+            .chunks(batch_size)
+            .then(move |batch| {
+                let permits = Arc::clone(&permits);
+                async move {
+                    let ids: Vec<_> = batch
+                        .iter()
+                        .filter(|(_, _, profile)| profile.managers)
+                        .map(|(_, runner, _)| runner.id)
+                        .collect();
+                    let attempted = ids.len() > 1;
+                    let mut managers = if attempted {
+                        with_request_permit(Arc::clone(&permits), self.client.batch_managers(&ids))
+                            .await
+                            .unwrap_or_else(|error| {
+                                tracing::debug!(%error, "Falling back to REST manager enrichment");
+                                HashMap::new()
+                            })
+                    } else {
+                        HashMap::new()
+                    };
+                    stream::iter(batch.into_iter().enumerate().map(
+                        move |(index, (item, runner, profile))| {
+                            let prefetched = managers.remove(&runner.id);
+                            let batch_request = usize::from(attempted && index == 0);
+                            let future = Self::enrich_runner(
+                                self.client.clone(),
+                                Arc::clone(&permits),
+                                runner,
+                                profile,
+                                prefetched,
+                            );
+                            async move {
+                                let mut result = future.await;
+                                result.manager_requests += batch_request;
+                                (item, result)
+                            }
+                        },
+                    ))
+                }
+            })
+            .flatten()
+            .buffer_unordered(self.max_enrichment_requests)
     }
 
     async fn enrich_runner(
@@ -752,9 +799,11 @@ impl Conductor {
         enrichment_permits: Arc<Semaphore>,
         runner: Runner,
         profile: EnrichmentProfile,
+        prefetched: Option<Vec<RunnerManager>>,
     ) -> RunnerEnrichmentResult {
         let runner_id = runner.id;
 
+        let manager_requests = usize::from(profile.managers && prefetched.is_none());
         let (detail_res, managers_res) = tokio::join!(
             async {
                 if profile.detail {
@@ -770,7 +819,9 @@ impl Conductor {
                 }
             },
             async {
-                if profile.managers {
+                if let Some(managers) = prefetched {
+                    Some(Ok(managers))
+                } else if profile.managers {
                     Some(
                         with_request_permit(
                             Arc::clone(&enrichment_permits),
@@ -815,6 +866,7 @@ impl Conductor {
         }
 
         RunnerEnrichmentResult {
+            manager_requests,
             runner: enriched,
             succeeded,
             detail_error,
@@ -1056,6 +1108,7 @@ fn merge_runner(existing: &mut Runner, incoming: Runner) {
     reason = "Tests retain mock servers and guards until their assertions finish."
 )]
 mod tests {
+    mod graphql;
     use super::*;
     use crate::config::{RunnerTarget, RunnerTargetKind};
     use crate::models::manager::RunnerManager;
