@@ -9,7 +9,7 @@ RUN mkdir src && echo 'fn main() {}' > src/main.rs && cargo build --locked --rel
 COPY src/ src/
 RUN touch src/main.rs && cargo build --locked --release && strip target/release/gitlab-runner-tui
 
-FROM alpine:3.24 AS ci
+FROM alpine:3.25 AS ci
 RUN apk add --no-cache bash ca-certificates grep jq
 ENV GITLAB_RUNNER_TUI_CONTAINER=1
 COPY --from=builder /app/target/release/gitlab-runner-tui /usr/local/bin/gitlab-runner-tui
