@@ -1,5 +1,52 @@
 # Changelog
 
+## [0.1.24](https://github.com/damacus/gitlab-runner-tui/compare/v0.1.23...v0.1.24) (2026-12-26)
+
+
+### Bug Fixes
+
+* **deps:** resolve RustSec lockfile failures ([#375](https://github.com/damacus/gitlab-runner-tui/issues/375)) ([6a46e65](https://github.com/damacus/gitlab-runner-tui/commit/6a46e65b3a8712ce6711f3bf1802af7a15e925a3))
+* **deps:** update dependency cargo:cargo-zigbuild to v0.25.0 ([#393](https://github.com/damacus/gitlab-runner-tui/issues/393)) ([021dcc4](https://github.com/damacus/gitlab-runner-tui/commit/021dcc4e653834503837c8b8d970341951461bfc))
+* **deps:** update dependency cargo:cargo-zigbuild to v0.25.1 ([#406](https://github.com/damacus/gitlab-runner-tui/issues/406)) ([4a5d7b5](https://github.com/damacus/gitlab-runner-tui/commit/4a5d7b55a0166c1c40571d824cff8a07e0ec19c7))
+* **deps:** update dependency jdx/mise to v2026.11.10 ([#346](https://github.com/damacus/gitlab-runner-tui/issues/346)) ([78176a7](https://github.com/damacus/gitlab-runner-tui/commit/78176a797c080663c65b79119035c9a1557c5e0b))
+* **deps:** update dependency jdx/mise to v2026.11.11 ([#353](https://github.com/damacus/gitlab-runner-tui/issues/353)) ([5df619b](https://github.com/damacus/gitlab-runner-tui/commit/5df619b6ad3870ea9f7424af9a08f1509b473e62))
+* **deps:** update dependency jdx/mise to v2026.11.12 ([#354](https://github.com/damacus/gitlab-runner-tui/issues/354)) ([a740016](https://github.com/damacus/gitlab-runner-tui/commit/a740016f19591bfe822a3e65abeef0c4ac910b7d))
+* **deps:** update dependency jdx/mise to v2026.11.13 ([#361](https://github.com/damacus/gitlab-runner-tui/issues/361)) ([c45ec30](https://github.com/damacus/gitlab-runner-tui/commit/c45ec30a8a313117e1846589202b50c08a6d9469))
+* **deps:** update dependency jdx/mise to v2026.11.14 ([#364](https://github.com/damacus/gitlab-runner-tui/issues/364)) ([25a7619](https://github.com/damacus/gitlab-runner-tui/commit/25a76197a5064b1408c55e36987e58e166d2209c))
+* **deps:** update dependency jdx/mise to v2026.12.0 ([#372](https://github.com/damacus/gitlab-runner-tui/issues/372)) ([721435b](https://github.com/damacus/gitlab-runner-tui/commit/721435b61bf251d43be59e7aa63d61e7f2c8165f))
+* **deps:** update dependency jdx/mise to v2026.12.10 ([#402](https://github.com/damacus/gitlab-runner-tui/issues/402)) ([dd47bf8](https://github.com/damacus/gitlab-runner-tui/commit/dd47bf8bf3f1be5d380cc4ac9a1681e732bfa358))
+* **deps:** update dependency jdx/mise to v2026.12.11 ([#403](https://github.com/damacus/gitlab-runner-tui/issues/403)) ([09442e7](https://github.com/damacus/gitlab-runner-tui/commit/09442e7217e5d19aaf0dc8bf4614f20e0c48a622))
+* **deps:** update dependency jdx/mise to v2026.12.12 ([#409](https://github.com/damacus/gitlab-runner-tui/issues/409)) ([c0fa7f3](https://github.com/damacus/gitlab-runner-tui/commit/c0fa7f350fdcb9b7ff504345b2a6029d6f8e2196))
+* **deps:** update dependency jdx/mise to v2026.12.6 ([#381](https://github.com/damacus/gitlab-runner-tui/issues/381)) ([9c80b4f](https://github.com/damacus/gitlab-runner-tui/commit/9c80b4fa227cf4a5bccb40bd363f9fa1fba442ba))
+* **deps:** update dependency jdx/mise to v2026.12.7 ([#390](https://github.com/damacus/gitlab-runner-tui/issues/390)) ([4c29a92](https://github.com/damacus/gitlab-runner-tui/commit/4c29a9255a5edd6de817f779196944b001788622))
+* **deps:** update dependency jdx/mise to v2026.12.8 ([#395](https://github.com/damacus/gitlab-runner-tui/issues/395)) ([8bade45](https://github.com/damacus/gitlab-runner-tui/commit/8bade45c0825245ee3eadf20111608b45acb5c35))
+* **deps:** update dependency jdx/mise to v2026.12.9 ([#399](https://github.com/damacus/gitlab-runner-tui/issues/399)) ([74952cf](https://github.com/damacus/gitlab-runner-tui/commit/74952cf8ad6e9a2fcbe1ecc9b1d2c5a24a849cc1))
+* **deps:** update dependency rust to v1.100.1 ([#370](https://github.com/damacus/gitlab-runner-tui/issues/370)) ([f3274eb](https://github.com/damacus/gitlab-runner-tui/commit/f3274eba401055842c2ef54503b09cd8a4f6c2ce))
+* **deps:** update jdx/mise-action action to v5.2.10 ([#347](https://github.com/damacus/gitlab-runner-tui/issues/347)) ([41ef91c](https://github.com/damacus/gitlab-runner-tui/commit/41ef91c7c4749255637863e8d0bdf8685f0286d2))
+* **deps:** update jdx/mise-action action to v5.5.0 ([#358](https://github.com/damacus/gitlab-runner-tui/issues/358)) ([70c1e14](https://github.com/damacus/gitlab-runner-tui/commit/70c1e148fbae4a6f2ce053bc6ccd097c8bd0f499))
+* **deps:** update jdx/mise-action action to v5.6.0 ([#387](https://github.com/damacus/gitlab-runner-tui/issues/387)) ([b8f8813](https://github.com/damacus/gitlab-runner-tui/commit/b8f88134fd619fb4375db6e90c7e25e58c70ee40))
+* **deps:** update jdx/mise-action action to v5.6.1 ([#391](https://github.com/damacus/gitlab-runner-tui/issues/391)) ([8a61f07](https://github.com/damacus/gitlab-runner-tui/commit/8a61f077ea3a5348902432b0c0f550966d82e75f))
+* **deps:** update jdx/mise-action action to v5.6.2 ([#401](https://github.com/damacus/gitlab-runner-tui/issues/401)) ([4af283e](https://github.com/damacus/gitlab-runner-tui/commit/4af283e97c596c0e6b0b4910592da43201dbfabd))
+* **deps:** update rust crate anyhow to v1.0.105 ([#359](https://github.com/damacus/gitlab-runner-tui/issues/359)) ([5faadcc](https://github.com/damacus/gitlab-runner-tui/commit/5faadcc5e1ba5078dcbb245ac95bbcc8ecc88446))
+* **deps:** update rust crate clap to v4.6.10 ([#366](https://github.com/damacus/gitlab-runner-tui/issues/366)) ([745dedd](https://github.com/damacus/gitlab-runner-tui/commit/745dedd79fd55e4b15e4a24d9d4de282ffe33bde))
+* **deps:** update rust crate clap to v4.6.8 ([#340](https://github.com/damacus/gitlab-runner-tui/issues/340)) ([be7ddcc](https://github.com/damacus/gitlab-runner-tui/commit/be7ddccd1f8ec9002645b1740f4945f47edfe5a9))
+* **deps:** update rust crate clap to v4.6.9 ([#352](https://github.com/damacus/gitlab-runner-tui/issues/352)) ([0c85898](https://github.com/damacus/gitlab-runner-tui/commit/0c8589817240b13a68ffd2581198da034224a0ff))
+* **deps:** update rust crate jiff to v1.0.1 ([#344](https://github.com/damacus/gitlab-runner-tui/issues/344)) ([afadf05](https://github.com/damacus/gitlab-runner-tui/commit/afadf05a2b9f505a909b60149b8f6b92978b4d10))
+* **deps:** update rust crate jiff to v1.0.2 ([#355](https://github.com/damacus/gitlab-runner-tui/issues/355)) ([9f64f0e](https://github.com/damacus/gitlab-runner-tui/commit/9f64f0e5af25db14c36aa3742bc8ddca62888539))
+* **deps:** update rust crate jiff to v1.0.3 ([#365](https://github.com/damacus/gitlab-runner-tui/issues/365)) ([9eafc31](https://github.com/damacus/gitlab-runner-tui/commit/9eafc31056021150f99dfa3b22cae8a770049607))
+* **deps:** update rust crate jiff to v1.1.1 ([#380](https://github.com/damacus/gitlab-runner-tui/issues/380)) ([b133393](https://github.com/damacus/gitlab-runner-tui/commit/b13339384f9b8caf5aa38697a77edf33598c4612))
+* **deps:** update rust crate serde to v1.0.230 ([#388](https://github.com/damacus/gitlab-runner-tui/issues/388)) ([c856b26](https://github.com/damacus/gitlab-runner-tui/commit/c856b26c3b883e9e0483bffc97504913a04e8676))
+* **deps:** update rust crate tokio to v1.54.2 ([#392](https://github.com/damacus/gitlab-runner-tui/issues/392)) ([e7ae279](https://github.com/damacus/gitlab-runner-tui/commit/e7ae279f25319e51b52c793d77f1c739fc6e1439))
+* **deps:** update rust crate toml to v1.2.2 ([#356](https://github.com/damacus/gitlab-runner-tui/issues/356)) ([e43fe6c](https://github.com/damacus/gitlab-runner-tui/commit/e43fe6c27e7b9f0e7c2455419e62e83177c72154))
+* **deps:** update rust crate toml to v1.2.3 ([#367](https://github.com/damacus/gitlab-runner-tui/issues/367)) ([c12ba38](https://github.com/damacus/gitlab-runner-tui/commit/c12ba3857dd23cf48d7eee307a4c313a18aeab96))
+* **deps:** update tokio-tracing monorepo ([#396](https://github.com/damacus/gitlab-runner-tui/issues/396)) ([72950b4](https://github.com/damacus/gitlab-runner-tui/commit/72950b4ad3cff6c3992febff7e1f2bb8fdb1fa1e))
+* gate Renovate automerge on age and CI ([8988cba](https://github.com/damacus/gitlab-runner-tui/commit/8988cbada4f47b91cafafaa41187cf7f92415c0c))
+
+
+### Performance Improvements
+
+* batch runner refresh updates ([#342](https://github.com/damacus/gitlab-runner-tui/issues/342)) ([66a0a74](https://github.com/damacus/gitlab-runner-tui/commit/66a0a7449349cfc42320b7cfde8d909ec7fcef38))
+
 ## [0.1.23](https://github.com/damacus/gitlab-runner-tui/compare/v0.1.22...v0.1.23) (2026-11-23)
 
 
